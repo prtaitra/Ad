@@ -22,10 +22,16 @@
   <div id="root"></div>
 
   <script type="text/babel">
-    const { useState, useEffect, useMemo } = React;
+    const { useState, useEffect, useMemo, useRef } = React;
 
     // 🔒 安全性設計：程式碼內不寫死任何 API 網址，改由使用者開啟網頁後動態輸入並存於個人瀏覽器本機
     const STORAGE_API_KEY = 'taitra_pr_gas_api_url';
+    // 👤 本機記憶使用者顯示名稱（用於線上共編人數名單與修改紀錄）
+    const STORAGE_USER_NAME_KEY = 'taitra_pr_user_name';
+    // 💡 本機記憶「跨年度比較 - 媒體歷年預算比較」的自訂媒體順序
+    const STORAGE_COMPARE_MEDIA_ORDER_KEY = 'taitra_pr_compare_media_order';
+    // 🔄 背景靜默自動同步間隔（25 秒）
+    const AUTO_SYNC_INTERVAL_MS = 25000;
 
     const PRESET_MEDIA_LIST = [
       "工商時報", "經濟日報", "商業周刊", 
@@ -34,8 +40,49 @@
 
     const PRESET_YEARS = ["2026", "2027", "2028", "2029"];
 
+    // 💡 走期比較輔助函式：由早到晚排列（未定走期排在最後）
+    const compareScheduleDates = (a, b) => {
+      const aStart = (a.startDate || '').trim();
+      const bStart = (b.startDate || '').trim();
+      const aEnd = (a.endDate || '').trim();
+      const bEnd = (b.endDate || '').trim();
+
+      const aKey = aStart || aEnd || '9999-12-31';
+      const bKey = bStart || bEnd || '9999-12-31';
+
+      if (aKey !== bKey) {
+        return aKey.localeCompare(bKey);
+      }
+
+      const aEndKey = aEnd || '9999-12-31';
+      const bEndKey = bEnd || '9999-12-31';
+      return aEndKey.localeCompare(bEndKey);
+    };
+
+    // 💡 取得目前時間 HH:MM:SS 字串
+    const formatTimeNow = () => {
+      const now = new Date();
+      return now.toTimeString().slice(0, 8);
+    };
+
     function App() {
-      // 💡 API 網址狀態 (優先讀取使用者瀏覽器本機記憶，無則為空字串)
+      // 💡 目前分頁的唯一識別碼（區分同一人開多個分頁或不同同仁）
+      const clientIdRef = useRef('C-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6));
+
+      // 💡 使用者顯示名稱
+      const [userName, setUserName] = useState(() => {
+        const saved = localStorage.getItem(STORAGE_USER_NAME_KEY);
+        if (saved) return saved;
+        const fallback = '同仁#' + Math.floor(10 + Math.random() * 89);
+        localStorage.setItem(STORAGE_USER_NAME_KEY, fallback);
+        return fallback;
+      });
+      const [userNameInput, setUserNameInput] = useState(userName);
+
+      // 👥 目前線上共編人員清單
+      const [activeUsers, setActiveUsers] = useState([]);
+
+      // 💡 API 網址狀態
       const [gasUrl, setGasUrl] = useState(() => {
         return localStorage.getItem(STORAGE_API_KEY) || '';
       });
@@ -46,6 +93,15 @@
 
       const [exhibitions, setExhibitions] = useState([]);
       const [mediaKpis, setMediaKpis] = useState([]);
+
+      // 🔄 同步寫入排隊與最新狀態 Ref
+      const syncQueueRef = useRef(Promise.resolve());
+      const activeWriteCountRef = useRef(0);
+      const isFetchingRef = useRef(false);
+      const latestDataRef = useRef({ exhibitions: [], mediaKpis: [] });
+      useEffect(() => {
+        latestDataRef.current = { exhibitions, mediaKpis };
+      }, [exhibitions, mediaKpis]);
 
       // 💡 媒體年度 KPI 區塊收合狀態與檢視年份
       const [isKpiSectionExpanded, setIsKpiSectionExpanded] = useState(false);
@@ -60,8 +116,20 @@
       // 💡 「總體數據儀表板」檢視年份 ('ALL' 或特定年份)
       const [dashboardSelectedYear, setDashboardSelectedYear] = useState('2027');
 
-      // 💡 「跨年度比較」分頁選取的單一特定活動名稱 (以小寫 key 儲存以支援大小寫通用)
+      // 💡 「跨年度比較」分頁選取的單一特定活動名稱
       const [compareActivityKey, setCompareActivityKey] = useState('');
+
+      // 💡 「跨年度比較 - 媒體被投放歷年預算量比較」自訂媒體順序與拖曳狀態
+      const [compareMediaOrder, setCompareMediaOrder] = useState(() => {
+        try {
+          const saved = localStorage.getItem(STORAGE_COMPARE_MEDIA_ORDER_KEY);
+          return saved ? JSON.parse(saved) : [];
+        } catch (e) {
+          return [];
+        }
+      });
+      const [draggedCompareMedia, setDraggedCompareMedia] = useState(null);
+      const [dragOverCompareMedia, setDragOverCompareMedia] = useState(null);
 
       // 💡 媒體甘特圖展開狀態
       const [expandedTimelineMedia, setExpandedTimelineMedia] = useState([]);
@@ -81,6 +149,119 @@
         setExpandedExhibitions(prev => 
           prev.includes(exId) ? prev.filter(id => id !== exId) : [...prev, exId]
         );
+      };
+
+      // 🔄 解析 GAS 回傳格式
+      const parseCloudPayload = (data) => {
+        if (Array.isArray(data)) {
+          return { exhibitions: data, mediaKpis: [], activeUsers: [] };
+        } else if (data && typeof data === 'object') {
+          return {
+            exhibitions: Array.isArray(data.exhibitions) ? data.exhibitions : [],
+            mediaKpis: Array.isArray(data.mediaKpis) ? data.mediaKpis : [],
+            activeUsers: Array.isArray(data.activeUsers) ? data.activeUsers : []
+          };
+        }
+        return { exhibitions: [], mediaKpis: [], activeUsers: [] };
+      };
+
+      // 🔄 發送指令給 GAS 後台（由 GAS 加鎖比對後精準合併寫入 Google Sheet）
+      const sendCloudCommand = (optimisticExhibitions, optimisticKpis, commandPayload) => {
+        const cleanUrl = (gasUrl || '').trim();
+        if (!cleanUrl) {
+          alert('尚未設定 API 網址，請先貼上 GAS 網址並連線後再進行編輯！');
+          return;
+        }
+
+        // 1. 樂觀更新（Optimistic UI）：畫面立即套用，體感零延遲
+        setExhibitions(optimisticExhibitions);
+        setMediaKpis(optimisticKpis);
+
+        activeWriteCountRef.current += 1;
+        setIsSaving(true);
+        setSyncStatus('⚡ 正在送出指令至雲端後台比對寫入...');
+
+        const fullBody = {
+          ...commandPayload,
+          clientId: clientIdRef.current,
+          userName: userName
+        };
+
+        // 2. 序列排隊發送指令
+        syncQueueRef.current = syncQueueRef.current
+          .then(async () => {
+            const res = await fetch(cleanUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify(fullBody)
+            });
+
+            // 嘗試讀取 GAS 回傳的比對結果（若成功寫入會回傳最新資料；若同一筆被別人搶先改過會回傳 conflict）
+            let result = null;
+            try {
+              result = await res.json();
+            } catch (parseErr) {
+              result = null;
+            }
+
+            if (result && result.status === 'conflict') {
+              // 發現同一筆資料剛剛被其他同仁修改過！
+              const forceOverwrite = confirm(
+                `⚠️ 同步衝突提醒：\n\n這筆資料在您操作期間，剛剛已被「${result.conflictBy || '其他同仁'}」搶先更新過！\n\n` +
+                `・按【確定】：強制以「您的版本」覆蓋雲端\n` +
+                `・按【取消】：放棄本次修改，並載入雲端最新內容`
+              );
+
+              if (forceOverwrite) {
+                const retryRes = await fetch(cleanUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                  body: JSON.stringify({ ...fullBody, force: true })
+                });
+                const retryJson = await retryRes.json().catch(() => null);
+                if (retryJson && Array.isArray(retryJson.exhibitions)) {
+                  setExhibitions(retryJson.exhibitions);
+                  setMediaKpis(retryJson.mediaKpis || []);
+                }
+                setSyncStatus(`已強制覆蓋並同步至雲端（${formatTimeNow()}）`);
+              } else {
+                // 載入雲端最新版
+                if (Array.isArray(result.exhibitions)) {
+                  setExhibitions(result.exhibitions);
+                  setMediaKpis(result.mediaKpis || []);
+                } else {
+                  await fetchCloudData(cleanUrl, { silent: true });
+                }
+                setSyncStatus(`已還原為「${result.conflictBy || '其他同仁'}」的最新版本（${formatTimeNow()}）`);
+              }
+            } else if (result && result.status === 'busy') {
+              alert('目前有多位同仁同時寫入中，請稍候 2 秒再試一次。');
+              await fetchCloudData(cleanUrl, { silent: true });
+            } else if (result && result.status === 'success') {
+              // 後台已合併完畢並回傳包含所有同仁最新修改的資料
+              if (Array.isArray(result.exhibitions)) {
+                setExhibitions(result.exhibitions);
+              }
+              if (Array.isArray(result.mediaKpis)) {
+                setMediaKpis(result.mediaKpis);
+              }
+              setSyncStatus(`雲端比對合併成功！（${formatTimeNow()}）`);
+            } else {
+              // 若無法直接讀取回應，改為再抓一次最新資料確保同步
+              await fetchCloudData(cleanUrl, { silent: true });
+              setSyncStatus(`雲端同步完成（${formatTimeNow()}）`);
+            }
+          })
+          .catch((err) => {
+            console.error('Command save error:', err);
+            setSyncStatus('寫入失敗，請檢查網路連線後重試');
+          })
+          .finally(() => {
+            activeWriteCountRef.current = Math.max(0, activeWriteCountRef.current - 1);
+            if (activeWriteCountRef.current === 0) {
+              setIsSaving(false);
+            }
+          });
       };
 
       // 活動拖拉排序處理
@@ -113,7 +294,10 @@
         setDraggedIndex(null);
         setDragOverIndex(null);
 
-        saveCloudData(updatedList, mediaKpis);
+        sendCloudCommand(updatedList, mediaKpis, {
+          action: 'REORDER_EXHIBITIONS',
+          orderedIds: updatedList.map(item => item.id)
+        });
       };
 
       const handleDragEnd = () => {
@@ -160,7 +344,10 @@
         setDraggedKpiId(null);
         setDragOverKpiId(null);
 
-        saveCloudData(exhibitions, updatedKpis);
+        sendCloudCommand(exhibitions, updatedKpis, {
+          action: 'REORDER_KPIS',
+          orderedIds: updatedKpis.map(k => k.id)
+        });
       };
 
       const handleKpiDragEnd = () => {
@@ -218,7 +405,7 @@
         return Array.from(mediaSet);
       }, [exhibitions, mediaKpis]);
 
-      // 💡 動態歷史活動名稱清單 (大小寫通用去重，保留首次出現的顯示名稱，同時瀏覽器 datalist 支援大小寫模糊搜尋)
+      // 💡 動態歷史活動名稱清單 (大小寫通用去重)
       const dynamicExhibitionNames = useMemo(() => {
         const nameMap = new Map();
         exhibitions.forEach(ex => {
@@ -233,7 +420,7 @@
         return Array.from(nameMap.values()).sort((a, b) => a.localeCompare(b, 'zh-TW'));
       }, [exhibitions]);
 
-      // 💡 動態歷史承辦單位清單 (自動擷取曾經輸入過的承辦單位)
+      // 💡 動態歷史承辦單位清單
       const dynamicDepartments = useMemo(() => {
         const deptSet = new Set();
         exhibitions.forEach(ex => {
@@ -244,7 +431,7 @@
         return Array.from(deptSet).sort((a, b) => a.localeCompare(b, 'zh-TW'));
       }, [exhibitions]);
 
-      // 取得所有出現過的年份清單 (由小到大排序：年份越小的越前面)
+      // 取得所有出現過的年份清單 (由小到大排序)
       const availableYears = useMemo(() => {
         const yearsSet = new Set();
         exhibitions.forEach(ex => {
@@ -277,89 +464,138 @@
         }
       }, [availableYears]);
 
-      // 連線並讀取 Google Sheet 雲端資料
-      const fetchCloudData = async (targetUrl = gasUrl) => {
+      // 連線並讀取 Google Sheet 雲端資料 + 順便報到取得線上共編人數
+      const fetchCloudData = async (targetUrl = gasUrl, { silent = false } = {}) => {
         const cleanUrl = (targetUrl || '').trim();
         if (!cleanUrl) {
-          setSyncStatus('尚未連線（請輸入 API 網址以載入資料）');
+          if (!silent) setSyncStatus('尚未連線（請輸入 API 網址以載入資料）');
           return;
         }
         if (!cleanUrl.startsWith('https://script.google.com/')) {
-          alert('請輸入正確的 Google Apps Script 網頁應用程式網址（以 https://script.google.com/ 開頭）');
+          if (!silent) alert('請輸入正確的 Google Apps Script 網頁應用程式網址（以 https://script.google.com/ 開頭）');
           return;
         }
 
-        setIsLoading(true);
-        setSyncStatus('正在連線並同步雲端資料...');
+        if (silent && (activeWriteCountRef.current > 0 || isFetchingRef.current)) {
+          return;
+        }
+
+        isFetchingRef.current = true;
+        if (!silent) {
+          setIsLoading(true);
+          setSyncStatus('正在連線並同步雲端資料...');
+        }
+
         try {
-          const res = await fetch(cleanUrl);
+          const separator = cleanUrl.includes('?') ? '&' : '?';
+          const fetchUrl = `${cleanUrl}${separator}clientId=${encodeURIComponent(clientIdRef.current)}&userName=${encodeURIComponent(userName)}&_t=${Date.now()}`;
+          const res = await fetch(fetchUrl, { cache: 'no-store' });
           const data = await res.json();
-          if (Array.isArray(data)) {
-            setExhibitions(data);
-            setMediaKpis([]);
-          } else if (data && typeof data === 'object') {
-            setExhibitions(Array.isArray(data.exhibitions) ? data.exhibitions : []);
-            setMediaKpis(Array.isArray(data.mediaKpis) ? data.mediaKpis : []);
+
+          if (activeWriteCountRef.current > 0) {
+            return;
           }
-          setSyncStatus('雲端資料已是最新狀態');
+
+          const parsed = parseCloudPayload(data);
+          setActiveUsers(parsed.activeUsers);
+
+          const hasChanged =
+            JSON.stringify(parsed.exhibitions) !== JSON.stringify(latestDataRef.current.exhibitions) ||
+            JSON.stringify(parsed.mediaKpis) !== JSON.stringify(latestDataRef.current.mediaKpis);
+
+          if (hasChanged) {
+            setExhibitions(parsed.exhibitions);
+            setMediaKpis(parsed.mediaKpis);
+            setSyncStatus(
+              silent
+                ? `🔄 已自動同步其他同仁最新更新（${formatTimeNow()}）`
+                : `雲端資料已更新（${formatTimeNow()}）`
+            );
+          } else if (!silent) {
+            setSyncStatus(`雲端資料已是最新狀態（${formatTimeNow()}）`);
+          }
         } catch (err) {
           console.error('Fetch error:', err);
-          setSyncStatus('雲端連線失敗，請檢查 API 網址是否正確或權限是否已開啟');
+          if (!silent) {
+            setSyncStatus('雲端連線失敗，請檢查 API 網址是否正確或權限是否已開啟');
+          }
         } finally {
-          setIsLoading(false);
+          isFetchingRef.current = false;
+          if (!silent) {
+            setIsLoading(false);
+          }
         }
       };
 
-      // 儲存資料至 Google Sheet 雲端資料庫
-      const saveCloudData = async (newExhibitions, newKpis = mediaKpis) => {
-        const cleanUrl = (gasUrl || '').trim();
-        if (!cleanUrl) {
-          alert('尚未設定 API 網址，請先貼上 GAS 網址並連線後再進行編輯！');
-          return;
-        }
+      // 🔄 背景每 25 秒自動靜默同步 + 報到在線狀態；且閒置後切回分頁時立即同步最新資料
+      useEffect(() => {
+        if (!gasUrl) return;
 
-        setExhibitions(newExhibitions);
-        setMediaKpis(newKpis);
+        const timer = setInterval(() => {
+          const isUserBusy =
+            isModalOpen ||
+            isKpiModalOpen ||
+            isApiModalOpen ||
+            draggedIndex !== null ||
+            draggedKpiId !== null ||
+            activeWriteCountRef.current > 0;
 
-        const payload = {
-          exhibitions: newExhibitions,
-          mediaKpis: newKpis
+          if (!isUserBusy && !document.hidden) {
+            fetchCloudData(gasUrl, { silent: true });
+          }
+        }, AUTO_SYNC_INTERVAL_MS);
+
+        // 當同仁閒置一段時間後重新切回此分頁時，立刻抓取最新雲端資料
+        const handleVisibilityChange = () => {
+          if (!document.hidden && activeWriteCountRef.current === 0 && !isModalOpen && !isKpiModalOpen) {
+            fetchCloudData(gasUrl, { silent: true });
+          }
         };
 
-        setIsSaving(true);
-        setSyncStatus('正在寫入 Google Sheet 雲端資料庫...');
-        try {
-          await fetch(cleanUrl, {
-            method: 'POST',
-            mode: 'no-cors',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-          });
-          setSyncStatus('雲端共編資料庫同步成功！');
-        } catch (err) {
-          console.error('Save error:', err);
-          setSyncStatus('寫入失敗，請稍後再試');
-        } finally {
-          setIsSaving(false);
-        }
-      };
+        // 關閉分頁前通知後台移除在線名單
+        const handleBeforeUnload = () => {
+          try {
+            navigator.sendBeacon(
+              gasUrl,
+              JSON.stringify({
+                action: 'LEAVE',
+                clientId: clientIdRef.current,
+                userName: userName
+              })
+            );
+          } catch (e) {}
+        };
 
-      // 儲存並套用 API 網址
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+        window.addEventListener('beforeunload', handleBeforeUnload);
+
+        return () => {
+          clearInterval(timer);
+          document.removeEventListener('visibilitychange', handleVisibilityChange);
+          window.removeEventListener('beforeunload', handleBeforeUnload);
+        };
+      }, [gasUrl, userName, isModalOpen, isKpiModalOpen, isApiModalOpen, draggedIndex, draggedKpiId]);
+
+      // 儲存並套用 API 網址與使用者暱稱
       const handleConnectApi = (e) => {
         e.preventDefault();
-        const trimmed = apiUrlInput.trim();
-        if (!trimmed) {
+        const trimmedUrl = apiUrlInput.trim();
+        const trimmedName = (userNameInput || '').trim() || '未具名同仁';
+
+        if (!trimmedUrl) {
           alert('請貼上 GAS Web App API 網址');
           return;
         }
-        if (!trimmed.startsWith('https://script.google.com/')) {
+        if (!trimmedUrl.startsWith('https://script.google.com/')) {
           alert('網址格式不正確，請確認是否為 Google Apps Script 產生的網頁應用程式網址（https://script.google.com/...）');
           return;
         }
-        localStorage.setItem(STORAGE_API_KEY, trimmed);
-        setGasUrl(trimmed);
+        localStorage.setItem(STORAGE_API_KEY, trimmedUrl);
+        localStorage.setItem(STORAGE_USER_NAME_KEY, trimmedName);
+        setGasUrl(trimmedUrl);
+        setUserName(trimmedName);
         setIsApiModalOpen(false);
-        fetchCloudData(trimmed);
+        fetchCloudData(trimmedUrl);
       };
 
       // 清除 API 網址並中斷連線（清空畫面資料）
@@ -370,6 +606,7 @@
           setApiUrlInput('');
           setExhibitions([]);
           setMediaKpis([]);
+          setActiveUsers([]);
           setSelectedMediaNames([]);
           setIsApiModalOpen(false);
           setSyncStatus('已中斷連線並清除本機 API 金鑰');
@@ -519,7 +756,10 @@
       const handleDeleteMediaKpi = (id) => {
         if (confirm('確定要刪除此媒體 KPI 追蹤嗎？')) {
           const updatedKpis = mediaKpis.filter(k => k.id !== id);
-          saveCloudData(exhibitions, updatedKpis);
+          sendCloudCommand(exhibitions, updatedKpis, {
+            action: 'DELETE_KPI',
+            id
+          });
         }
       };
 
@@ -530,7 +770,7 @@
           return;
         }
         if (kpi) {
-          setEditingKpi(kpi);
+          setEditingKpi(JSON.parse(JSON.stringify(kpi)));
           setKpiForm({
             year: String(kpi.year || kpiSelectedYear),
             name: kpi.name,
@@ -555,23 +795,33 @@
         const targetVal = Number(kpiForm.targetKpi) || 0;
 
         let updatedKpis = [];
+        let savedKpiItem = null;
         if (editingKpi) {
-          updatedKpis = mediaKpis.map(k =>
-            k.id === editingKpi.id
-              ? { ...k, year: cleanYear, name: cleanName, targetKpi: targetVal }
-              : k
-          );
+          savedKpiItem = {
+            ...editingKpi,
+            year: cleanYear,
+            name: cleanName,
+            targetKpi: targetVal,
+            updatedBy: userName
+          };
+          updatedKpis = mediaKpis.map(k => (k.id === editingKpi.id ? savedKpiItem : k));
         } else {
-          const newItem = {
+          savedKpiItem = {
             id: 'KPI-' + Date.now(),
             year: cleanYear,
             name: cleanName,
-            targetKpi: targetVal
+            targetKpi: targetVal,
+            updatedBy: userName
           };
-          updatedKpis = [...mediaKpis, newItem];
+          updatedKpis = [...mediaKpis, savedKpiItem];
         }
 
-        saveCloudData(exhibitions, updatedKpis);
+        sendCloudCommand(exhibitions, updatedKpis, {
+          action: 'UPSERT_KPI',
+          item: savedKpiItem,
+          baseUpdatedAt: editingKpi ? (editingKpi.updatedAt || 0) : 0
+        });
+
         setKpiSelectedYear(cleanYear);
         setIsKpiSectionExpanded(true);
         setIsKpiModalOpen(false);
@@ -583,7 +833,7 @@
           return;
         }
         if (ex) {
-          setEditingExhibition(ex);
+          setEditingExhibition(JSON.parse(JSON.stringify(ex)));
           setFormData({
             name: ex.name || '',
             department: ex.department || '',
@@ -663,6 +913,7 @@
           totalBudget: Number(formData.totalBudget) || 0,
           year: cleanYear,
           notes: formData.notes || '',
+          updatedBy: userName,
           mediaItems: formData.mediaItems.map(item => ({
             ...item,
             exBudget: Number(item.exBudget) || 0,
@@ -677,7 +928,12 @@
           updatedList = [...exhibitions, newExhibition];
         }
 
-        saveCloudData(updatedList, mediaKpis);
+        sendCloudCommand(updatedList, mediaKpis, {
+          action: 'UPSERT_EXHIBITION',
+          item: newExhibition,
+          baseUpdatedAt: editingExhibition ? (editingExhibition.updatedAt || 0) : 0
+        });
+
         setExhibitionSelectedYear(cleanYear);
         setIsModalOpen(false);
       };
@@ -685,7 +941,10 @@
       const handleDeleteExhibition = (id) => {
         if (confirm('確定要刪除此活動規劃嗎？')) {
           const updatedList = exhibitions.filter(ex => ex.id !== id);
-          saveCloudData(updatedList, mediaKpis);
+          sendCloudCommand(updatedList, mediaKpis, {
+            action: 'DELETE_EXHIBITION',
+            id
+          });
         }
       };
 
@@ -711,10 +970,27 @@
         link.remove();
       };
 
-      // 💡 儀表板依據選定年份過濾資料
+      // 💡 儀表板依據選定年份過濾資料，並依「各展覽最早媒體投放走期」由早到晚排列（內部媒體亦依走期排序）
       const dashboardExhibitions = useMemo(() => {
-        if (dashboardSelectedYear === 'ALL') return exhibitions;
-        return exhibitions.filter(ex => String(ex.year || '2027').trim() === String(dashboardSelectedYear).trim());
+        const filtered = dashboardSelectedYear === 'ALL'
+          ? exhibitions
+          : exhibitions.filter(ex => String(ex.year || '2027').trim() === String(dashboardSelectedYear).trim());
+
+        return filtered
+          .map(ex => {
+            const sortedMediaItems = [...(ex.mediaItems || [])].sort(compareScheduleDates);
+            const earliestItem = sortedMediaItems.find(m => (m.startDate || '').trim() || (m.endDate || '').trim());
+            const earliestDateKey = earliestItem
+              ? ((earliestItem.startDate || '').trim() || (earliestItem.endDate || '').trim())
+              : '9999-12-31';
+
+            return {
+              ...ex,
+              sortedMediaItems,
+              earliestDateKey
+            };
+          })
+          .sort((a, b) => a.earliestDateKey.localeCompare(b.earliestDateKey));
       }, [exhibitions, dashboardSelectedYear]);
 
       const dashboardStats = useMemo(() => {
@@ -787,7 +1063,7 @@
         return name.replace(/20\d{2}/g, '').replace(/\s+/g, ' ').trim();
       };
 
-      // 💡 單一活動跨年度 series 整理（大小寫通用合併，例如 COMPUTEX / Computex / computex）
+      // 💡 單一活動跨年度 series 整理（大小寫通用合併）
       const uniqueActivitySeries = useMemo(() => {
         const seriesMap = {};
         exhibitions.forEach(ex => {
@@ -889,8 +1165,68 @@
           };
         });
 
-        return rows.sort((a, b) => b.grandTotalPR - a.grandTotalPR);
-      }, [exhibitions, availableYears]);
+        const defaultSorted = [...rows].sort((a, b) => b.grandTotalPR - a.grandTotalPR);
+        if (!compareMediaOrder || compareMediaOrder.length === 0) {
+          return defaultSorted;
+        }
+
+        const orderMap = new Map(compareMediaOrder.map((name, idx) => [name, idx]));
+        return defaultSorted.sort((a, b) => {
+          const idxA = orderMap.has(a.mediaName) ? orderMap.get(a.mediaName) : Number.MAX_SAFE_INTEGER;
+          const idxB = orderMap.has(b.mediaName) ? orderMap.get(b.mediaName) : Number.MAX_SAFE_INTEGER;
+          if (idxA !== idxB) return idxA - idxB;
+          return b.grandTotalPR - a.grandTotalPR;
+        });
+      }, [exhibitions, availableYears, compareMediaOrder]);
+
+      // 💡 跨年度比較第 3 點：拖拉調整媒體順序處理
+      const handleCompareMediaDragStart = (e, mediaName) => {
+        setDraggedCompareMedia(mediaName);
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', mediaName);
+      };
+
+      const handleCompareMediaDragOver = (e, mediaName) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        if (dragOverCompareMedia !== mediaName) {
+          setDragOverCompareMedia(mediaName);
+        }
+      };
+
+      const handleCompareMediaDrop = (e, targetMediaName) => {
+        e.preventDefault();
+        if (!draggedCompareMedia || draggedCompareMedia === targetMediaName) {
+          setDraggedCompareMedia(null);
+          setDragOverCompareMedia(null);
+          return;
+        }
+
+        const currentNames = mediaYearlyComparisonMatrix.map(r => r.mediaName);
+        const fromIndex = currentNames.indexOf(draggedCompareMedia);
+        const toIndex = currentNames.indexOf(targetMediaName);
+
+        if (fromIndex !== -1 && toIndex !== -1) {
+          const updatedOrder = [...currentNames];
+          const [moved] = updatedOrder.splice(fromIndex, 1);
+          updatedOrder.splice(toIndex, 0, moved);
+          setCompareMediaOrder(updatedOrder);
+          localStorage.setItem(STORAGE_COMPARE_MEDIA_ORDER_KEY, JSON.stringify(updatedOrder));
+        }
+
+        setDraggedCompareMedia(null);
+        setDragOverCompareMedia(null);
+      };
+
+      const handleCompareMediaDragEnd = () => {
+        setDraggedCompareMedia(null);
+        setDragOverCompareMedia(null);
+      };
+
+      const handleResetCompareMediaOrder = () => {
+        setCompareMediaOrder([]);
+        localStorage.removeItem(STORAGE_COMPARE_MEDIA_ORDER_KEY);
+      };
 
       const calculateTimelinePosition = (startStr, endStr, targetYear = '2027') => {
         if (!startStr || !endStr) return { left: '0%', width: '100%', isPlaceholder: true };
@@ -912,6 +1248,14 @@
         return { left: `${leftPercent}%`, width: `${widthPercent}%`, isPlaceholder: false };
       };
 
+      // 👥 整理目前線上不重複的同仁名稱列表
+      const onlineUserNames = useMemo(() => {
+        if (activeUsers.length === 0) return [userName];
+        const names = activeUsers.map(u => u.name);
+        if (!names.includes(userName)) names.push(userName);
+        return Array.from(new Set(names));
+      }, [activeUsers, userName]);
+
       return (
         <div className="min-h-screen flex flex-col">
           {/* Header */}
@@ -926,8 +1270,12 @@
                   <div className="flex items-center space-x-2 text-xs text-slate-400">
                     <span>媒體採購與預算整合管理系統</span>
                     {gasUrl ? (
-                      <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-1.5 py-0.5 rounded text-[10px]">
-                        ☁️ Google Sheet 已連線
+                      <span
+                        title={`目前線上同仁：${onlineUserNames.join('、')}`}
+                        className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full text-[10px] font-semibold flex items-center space-x-1"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                        <span>線上共編：{onlineUserNames.length} 人</span>
                       </span>
                     ) : (
                       <span className="bg-amber-500/20 text-amber-300 border border-amber-500/30 px-1.5 py-0.5 rounded text-[10px]">
@@ -979,9 +1327,10 @@
                 <button
                   onClick={() => {
                     setApiUrlInput(gasUrl);
+                    setUserNameInput(userName);
                     setIsApiModalOpen(true);
                   }}
-                  title="設定或中斷 Google Sheet API 連線網址"
+                  title="設定顯示名稱或 Google Sheet API 連線網址"
                   className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center space-x-1 border transition-all ${
                     gasUrl
                       ? 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border-emerald-700/60'
@@ -989,14 +1338,14 @@
                   }`}
                 >
                   <span>🔗</span>
-                  <span>{gasUrl ? 'API 設定' : '貼上 API 連線'}</span>
+                  <span>{gasUrl ? `${userName} · 設定` : '貼上 API 連線'}</span>
                 </button>
 
                 {gasUrl && (
                   <>
                     <button
                       onClick={() => fetchCloudData()}
-                      title="重新從 Google Sheet 抓取最新共編資料"
+                      title="立即從 Google Sheet 抓取最新共編資料（系統亦每 25 秒自動背景同步）"
                       className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center space-x-1"
                     >
                       <span>🔄</span>
@@ -1011,10 +1360,20 @@
               </div>
             </div>
 
-            {/* 即時連線狀態標示條 */}
-            <div className="bg-slate-800/80 px-4 py-1 text-[11px] text-slate-300 flex justify-between items-center border-t border-slate-800">
-              <span>雲端狀態：{syncStatus}</span>
-              {isSaving && <span className="text-amber-400 font-bold">⚡ 正在寫入 Google Sheet...</span>}
+            {/* 即時連線狀態與線上共編人員標示條 */}
+            <div className="bg-slate-800/80 px-4 py-1 text-[11px] text-slate-300 flex flex-wrap justify-between items-center gap-2 border-t border-slate-800">
+              <div className="flex items-center space-x-3">
+                <span>雲端狀態：{syncStatus}</span>
+                {gasUrl && (
+                  <span className="text-emerald-300/90">
+                    👥 目前在線（{onlineUserNames.length}人）：{onlineUserNames.join('、')}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center space-x-3">
+                {gasUrl && <span className="text-slate-400 hidden sm:inline">⏱️ 後台加鎖單筆合併 · 每 25 秒自動同步</span>}
+                {isSaving && <span className="text-amber-400 font-bold">⚡ 正在送出至後台比對寫入...</span>}
+              </div>
             </div>
           </header>
 
@@ -1038,6 +1397,20 @@
                 <form onSubmit={handleConnectApi} className="space-y-4">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      您的顯示名稱（方便共編時辨識誰在線上）
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="例如：潔心、展一組王小姐"
+                      value={userNameInput}
+                      onChange={(e) => setUserNameInput(e.target.value)}
+                      className="w-full text-sm p-3 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                       GAS Web App API 網址
                     </label>
                     <input
@@ -1049,7 +1422,7 @@
                       className="w-full text-sm p-3 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
                     />
                     <span className="text-[11px] text-slate-400 block mt-1.5">
-                      💡 網址僅會儲存在您目前使用的電腦瀏覽器本機中，不會上傳至公開網路；若使用公用電腦，離開前可點擊右上角「API 設定 → 中斷連線」清除。
+                      💡 網址僅會儲存在您目前使用的電腦瀏覽器本機中，不會上傳至公開網路；若使用公用電腦，離開前可點擊右上角「設定 → 中斷連線」清除。
                     </span>
                   </div>
 
@@ -1370,6 +1743,11 @@
                                             <span className="font-bold">⚠️ 超出預算上限：</span> NT$ {(totalPRAllocated - maxBudget).toLocaleString()}
                                           </div>
                                         )}
+                                        {ex.updatedBy && (
+                                          <div className="text-[11px] text-slate-400">
+                                            最後編輯：{ex.updatedBy}
+                                          </div>
+                                        )}
                                       </div>
                                       {ex.notes && (
                                         <p className="text-xs text-slate-600 bg-amber-50/50 p-2.5 rounded border border-amber-100">
@@ -1416,7 +1794,7 @@
                   </div>
                 )}
 
-                {/* 2. 依媒體 (支援年份切換 + 預設全取消) */}
+                {/* 2. 依媒體 (支援年份切換 + 預設全取消 + 明細依走期少到多/早到晚排序) */}
                 {activeTab === 'media' && (
                   <div className="space-y-6">
                     <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200 space-y-3">
@@ -1515,10 +1893,13 @@
                         </div>
 
                         <div className="space-y-6">
-                          <h4 className="font-bold text-slate-800 text-base">📋 {mediaSelectedYear} 年度各媒體投放明細比對</h4>
+                          <div className="flex flex-wrap justify-between items-center gap-2">
+                            <h4 className="font-bold text-slate-800 text-base">📋 {mediaSelectedYear} 年度各媒體投放明細比對</h4>
+                            <span className="text-xs text-slate-400">依走期先後順序排列</span>
+                          </div>
                           {selectedMediaGroupList.map(m => {
                             const isTimelineExpanded = expandedTimelineMedia.includes(m.mediaName);
-                            const sortedExhibitions = [...m.participatingExhibitions].sort((a, b) => b.prBudget - a.prBudget);
+                            const sortedExhibitions = [...m.participatingExhibitions].sort(compareScheduleDates);
 
                             return (
                               <div key={m.mediaName} className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
@@ -1546,7 +1927,9 @@
                                       const pos = calculateTimelinePosition(item.startDate, item.endDate, mediaSelectedYear);
                                       return (
                                         <div key={idx} className="space-y-1">
-                                          <div className="text-[11px] font-bold text-slate-700">{item.exhibitionName} <span className="text-slate-400">({item.year}年)</span></div>
+                                          <div className="text-[11px] font-bold text-slate-700">
+                                            {item.exhibitionName} <span className="text-slate-400">({item.year}年 · {item.startDate || '未定'} ~ {item.endDate || '未定'})</span>
+                                          </div>
                                           <div className="relative h-6 bg-slate-100 rounded border">
                                             {!pos.isPlaceholder && (
                                               <div className="absolute h-full bg-blue-600/85 rounded" style={{ left: pos.left, width: pos.width }}></div>
@@ -1566,7 +1949,7 @@
                                       <th className="px-4 py-3">承辦單位</th>
                                       <th className="px-4 py-3 text-right">展覽處原預算</th>
                                       <th className="px-4 py-3 text-right">公關組建議金額</th>
-                                      <th className="px-4 py-3">走期</th>
+                                      <th className="px-4 py-3">走期 ↑</th>
                                     </tr>
                                   </thead>
                                   <tbody className="divide-y">
@@ -1679,7 +2062,6 @@
 
                       {selectedSeriesDetail && (
                         <div className="space-y-4">
-                          {/* 各年度並排摘要卡片 */}
                           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                             {availableYears.map(yr => {
                               const rec = selectedSeriesDetail.recordsByYear[yr];
@@ -1743,17 +2125,26 @@
                       )}
                     </div>
 
-                    {/* 區塊三：媒體被投放歷年預算量比較（首欄凍結 + 支援多年份橫向滑動） */}
+                    {/* 區塊三：媒體被投放歷年預算量比較 */}
                     <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
                       <div className="flex flex-wrap justify-between items-center gap-2">
                         <h3 className="font-bold text-slate-800 text-base flex items-center">
                           <span className="mr-2">📰</span> 3. 媒體被投放歷年預算量比較 (依公關組建議分配金額)
                         </h3>
-                        {availableYears.length > 4 && (
+                        <div className="flex items-center space-x-3">
                           <span className="text-[11px] text-slate-400">
-                            ↔️ 年份較多時可左右滑動檢視（左側媒體名稱已自動固定）
+                            💡 按住左側「⋮⋮」可自由上下拖曳調整媒體順序
                           </span>
-                        )}
+                          {compareMediaOrder.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleResetCompareMediaOrder}
+                              className="text-[11px] text-slate-600 hover:text-blue-600 bg-slate-100 hover:bg-slate-200 px-2 py-0.5 rounded border border-slate-300 font-medium"
+                            >
+                              重設預設順序
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="overflow-x-auto border border-slate-200 rounded-lg">
@@ -1771,42 +2162,69 @@
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-200">
-                            {mediaYearlyComparisonMatrix.map(row => (
-                              <tr key={row.mediaName} className="group hover:bg-slate-50">
-                                <td className="px-4 py-3 font-bold text-slate-800 sticky left-0 z-10 bg-white group-hover:bg-slate-50 border-r border-slate-200 whitespace-nowrap">
-                                  {row.mediaName}
-                                </td>
-                                {availableYears.map((yr, idx) => {
-                                  const cell = row.byYear[yr] || { prSum: 0, exCount: 0 };
-                                  let diffBadge = null;
-                                  if (idx > 0) {
-                                    const prevCell = row.byYear[availableYears[idx - 1]] || { prSum: 0 };
-                                    if (prevCell.prSum > 0 && cell.prSum > 0) {
-                                      const pct = Math.round(((cell.prSum - prevCell.prSum) / prevCell.prSum) * 100);
-                                      if (pct > 0) {
-                                        diffBadge = <span className="text-[10px] text-emerald-600 ml-1">(+{pct}%)</span>;
-                                      } else if (pct < 0) {
-                                        diffBadge = <span className="text-[10px] text-rose-600 ml-1">({pct}%)</span>;
+                            {mediaYearlyComparisonMatrix.map(row => {
+                              const isDraggingRow = draggedCompareMedia === row.mediaName;
+                              const isDragOverRow = dragOverCompareMedia === row.mediaName && draggedCompareMedia !== row.mediaName;
+
+                              return (
+                                <tr
+                                  key={row.mediaName}
+                                  draggable
+                                  onDragStart={(e) => handleCompareMediaDragStart(e, row.mediaName)}
+                                  onDragOver={(e) => handleCompareMediaDragOver(e, row.mediaName)}
+                                  onDrop={(e) => handleCompareMediaDrop(e, row.mediaName)}
+                                  onDragEnd={handleCompareMediaDragEnd}
+                                  className={`group transition-colors ${
+                                    isDraggingRow
+                                      ? 'opacity-50 bg-blue-50'
+                                      : isDragOverRow
+                                      ? 'border-t-2 border-blue-500 bg-blue-50/40'
+                                      : 'hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <td className="px-4 py-3 font-bold text-slate-800 sticky left-0 z-10 bg-white group-hover:bg-slate-50 border-r border-slate-200 whitespace-nowrap">
+                                    <div className="flex items-center space-x-2">
+                                      <span
+                                        className="cursor-grab active:cursor-grabbing text-slate-400 hover:text-slate-600 px-0.5 rounded select-none font-bold text-sm"
+                                        title="按住上下拖曳調整位置"
+                                      >
+                                        ⋮⋮
+                                      </span>
+                                      <span>{row.mediaName}</span>
+                                    </div>
+                                  </td>
+                                  {availableYears.map((yr, idx) => {
+                                    const cell = row.byYear[yr] || { prSum: 0, exCount: 0 };
+                                    let diffBadge = null;
+                                    if (idx > 0) {
+                                      const prevCell = row.byYear[availableYears[idx - 1]] || { prSum: 0 };
+                                      if (prevCell.prSum > 0 && cell.prSum > 0) {
+                                        const pct = Math.round(((cell.prSum - prevCell.prSum) / prevCell.prSum) * 100);
+                                        if (pct > 0) {
+                                          diffBadge = <span className="text-[10px] text-emerald-600 ml-1">(+{pct}%)</span>;
+                                        } else if (pct < 0) {
+                                          diffBadge = <span className="text-[10px] text-rose-600 ml-1">({pct}%)</span>;
+                                        }
                                       }
                                     }
-                                  }
 
-                                  return (
-                                    <td key={yr} className="px-4 py-3 text-right whitespace-nowrap">
-                                      {cell.prSum > 0 ? (
-                                        <div>
-                                          <span className="font-bold text-blue-600">NT$ {cell.prSum.toLocaleString()}</span>
-                                          {diffBadge}
-                                          <span className="block text-[10px] text-slate-400">({cell.exCount} 展)</span>
-                                        </div>
-                                      ) : (
-                                        <span className="text-slate-300 text-xs">-</span>
-                                      )}
-                                    </td>
-                                  );
-                                })}
-                              </tr>
-                            ))}
+                                    return (
+                                      <td key={yr} className="px-4 py-3 text-right whitespace-nowrap">
+                                        {cell.prSum > 0 ? (
+                                          <div>
+                                            <span className="font-bold text-blue-600">NT$ {cell.prSum.toLocaleString()}</span>
+                                            {diffBadge}
+                                            <span className="block text-[10px] text-slate-400">({cell.exCount} 展)</span>
+                                          </div>
+                                        ) : (
+                                          <span className="text-slate-300 text-xs">-</span>
+                                        )}
+                                      </td>
+                                    );
+                                  })}
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -1814,10 +2232,9 @@
                   </div>
                 )}
 
-                {/* 4. 總體數據儀表板 (支援年份切換查看單一年度資料) */}
+                {/* 4. 總體數據儀表板 */}
                 {activeTab === 'dashboard' && (
                   <div className="space-y-6">
-                    {/* 年度切換列 */}
                     <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200 flex flex-wrap justify-between items-center gap-3">
                       <div className="flex items-center flex-wrap gap-2">
                         <span className="text-sm font-bold text-slate-800 flex items-center">
@@ -1881,9 +2298,14 @@
                     </div>
 
                     <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
-                      <h3 className="font-bold text-slate-800 text-base">
-                        📊 {dashboardSelectedYear === 'ALL' ? '全館各展覽' : `${dashboardSelectedYear} 年度各展覽`}媒體廣告投放走期甘特圖
-                      </h3>
+                      <div className="flex flex-wrap justify-between items-center gap-2">
+                        <h3 className="font-bold text-slate-800 text-base">
+                          📊 {dashboardSelectedYear === 'ALL' ? '全館各展覽' : `${dashboardSelectedYear} 年度各展覽`}媒體廣告投放走期甘特圖
+                        </h3>
+                        <span className="text-xs text-slate-400">
+                          依各展覽最早媒體投放時間由早到晚排列
+                        </span>
+                      </div>
                       <div className="border border-slate-200 rounded-lg p-4 bg-slate-50/50 space-y-3">
                         <div className="flex justify-between text-[11px] text-slate-400 border-b pb-2 font-mono">
                           <span>01月</span><span>03月</span><span>05月</span><span>07月</span><span>09月</span><span>11月</span><span>12月</span>
@@ -1892,13 +2314,20 @@
                           <div className="space-y-4">
                             {dashboardExhibitions.map(ex => (
                               <div key={ex.id} className="space-y-1.5 border-b pb-3">
-                                <div className="text-xs font-bold text-slate-800">{ex.name} <span className="font-normal text-slate-500">({ex.year || '2027'}年 - {ex.department})</span></div>
+                                <div className="text-xs font-bold text-slate-800">
+                                  {ex.name} <span className="font-normal text-slate-500">({ex.year || '2027'}年 - {ex.department})</span>
+                                </div>
                                 <div className="space-y-1">
-                                  {(ex.mediaItems || []).map((item, idx) => {
+                                  {ex.sortedMediaItems.map((item, idx) => {
                                     const pos = calculateTimelinePosition(item.startDate, item.endDate, ex.year || '2027');
                                     return (
                                       <div key={idx} className="relative h-6 bg-slate-200/60 rounded flex items-center px-2">
-                                        <span className="text-[11px] font-semibold text-slate-700 z-10 truncate w-1/3">{item.name}</span>
+                                        <span className="text-[11px] font-semibold text-slate-700 z-10 truncate w-1/3" title={`${item.name} (${item.startDate || '未定'} ~ ${item.endDate || '未定'})`}>
+                                          {item.name}
+                                          <span className="text-[10px] font-normal text-slate-500 ml-1.5">
+                                            {item.startDate || item.endDate ? `(${item.startDate || '未定'}~${item.endDate || '未定'})` : '(走期未定)'}
+                                          </span>
+                                        </span>
                                         <div className="absolute inset-y-1 right-2 left-1/3 bg-slate-100 rounded overflow-hidden">
                                           {!pos.isPlaceholder && (
                                             <div className="absolute h-full bg-blue-600/85 rounded" style={{ left: pos.left, width: pos.width }}></div>
@@ -1924,17 +2353,31 @@
             )}
           </main>
 
-          {/* 🔗 API 連線設定 / 登出清除視窗 Modal */}
+          {/* 🔗 API 連線設定 / 修改暱稱 / 登出清除視窗 Modal */}
           {isApiModalOpen && (
             <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
               <div className="bg-white rounded-2xl shadow-xl max-w-lg w-full overflow-hidden">
                 <div className="p-5 bg-slate-50 border-b flex justify-between items-center">
                   <h3 className="font-bold text-slate-800 text-base flex items-center">
-                    <span className="mr-2">🔗</span> Google Sheet API 連線設定
+                    <span className="mr-2">🔗</span> 線上共編與 Google Sheet API 設定
                   </h3>
                   <button type="button" onClick={() => setIsApiModalOpen(false)} className="text-slate-400 font-bold text-xl px-2">✕</button>
                 </div>
                 <form onSubmit={handleConnectApi} className="p-6 space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      您的顯示名稱 *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="例如：潔心、展一組王小姐"
+                      value={userNameInput}
+                      onChange={(e) => setUserNameInput(e.target.value)}
+                      className="w-full text-sm p-2.5 bg-slate-50 border border-slate-300 rounded-lg focus:ring-blue-500"
+                    />
+                  </div>
+
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
                       GAS Web App API 網址 *
