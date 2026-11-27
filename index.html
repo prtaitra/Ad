@@ -1,0 +1,2191 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>外貿協會公關組 - 媒體採購與預算整合管理系統 (GAS 雲端共編版)</title>
+  <!-- React & ReactDOM -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <!-- Babel for JSX -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@300;400;500;700&display=swap');
+    body { font-family: 'Noto Sans TC', sans-serif; }
+  </style>
+  <!-- 網站書籤圖示 -->
+  <link rel="icon" type="image/png" href="./favicon.png">
+</head>
+<body class="bg-slate-50 text-slate-800">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo } = React;
+
+    // 🔒 安全性設計：程式碼內不寫死任何 API 網址，改由使用者開啟網頁後動態輸入並存於個人瀏覽器本機
+    const STORAGE_API_KEY = 'taitra_pr_gas_api_url';
+
+    const PRESET_MEDIA_LIST = [
+      "工商時報", "經濟日報", "商業周刊", 
+      "自由時報", "聯合報", "中國時報"
+    ];
+
+    const PRESET_YEARS = ["2026", "2027", "2028", "2029"];
+
+    function App() {
+      // 💡 API 網址狀態 (優先讀取使用者瀏覽器本機記憶，無則為空字串)
+      const [gasUrl, setGasUrl] = useState(() => {
+        return localStorage.getItem(STORAGE_API_KEY) || '';
+      });
+      const [apiUrlInput, setApiUrlInput] = useState(() => {
+        return localStorage.getItem(STORAGE_API_KEY) || '';
+      });
+      const [isApiModalOpen, setIsApiModalOpen] = useState(false);
+
+      const [exhibitions, setExhibitions] = useState([]);
+      const [mediaKpis, setMediaKpis] = useState([]);
+
+      // 💡 媒體年度 KPI 區塊收合狀態與檢視年份
+      const [isKpiSectionExpanded, setIsKpiSectionExpanded] = useState(false);
+      const [kpiSelectedYear, setKpiSelectedYear] = useState('2027');
+
+      // 💡 「資料匯入」中「各活動預算分配」檢視年份
+      const [exhibitionSelectedYear, setExhibitionSelectedYear] = useState('2027');
+
+      // 💡 「依媒體」分頁檢視年份
+      const [mediaSelectedYear, setMediaSelectedYear] = useState('2027');
+
+      // 💡 「總體數據儀表板」檢視年份 ('ALL' 或特定年份)
+      const [dashboardSelectedYear, setDashboardSelectedYear] = useState('2027');
+
+      // 💡 「跨年度比較」分頁選取的單一特定活動名稱 (以小寫 key 儲存以支援大小寫通用)
+      const [compareActivityKey, setCompareActivityKey] = useState('');
+
+      // 💡 媒體甘特圖展開狀態
+      const [expandedTimelineMedia, setExpandedTimelineMedia] = useState([]);
+      
+      // 💡 各活動卡片展開狀態 (預設空陣列 = 全部收合)
+      const [expandedExhibitions, setExpandedExhibitions] = useState([]);
+
+      // 💡 活動拖曳排序狀態
+      const [draggedIndex, setDraggedIndex] = useState(null);
+      const [dragOverIndex, setDragOverIndex] = useState(null);
+
+      // 💡 KPI 卡片拖曳排序狀態
+      const [draggedKpiId, setDraggedKpiId] = useState(null);
+      const [dragOverKpiId, setDragOverKpiId] = useState(null);
+
+      const handleToggleExhibitionExpand = (exId) => {
+        setExpandedExhibitions(prev => 
+          prev.includes(exId) ? prev.filter(id => id !== exId) : [...prev, exId]
+        );
+      };
+
+      // 活動拖拉排序處理
+      const handleDragStart = (e, index) => {
+        setDraggedIndex(index);
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', index.toString());
+      };
+
+      const handleDragOver = (e, index) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        if (dragOverIndex !== index) {
+          setDragOverIndex(index);
+        }
+      };
+
+      const handleDrop = (e, dropIndex) => {
+        e.preventDefault();
+        if (draggedIndex === null || draggedIndex === dropIndex) {
+          setDraggedIndex(null);
+          setDragOverIndex(null);
+          return;
+        }
+
+        const updatedList = [...exhibitions];
+        const [movedItem] = updatedList.splice(draggedIndex, 1);
+        updatedList.splice(dropIndex, 0, movedItem);
+
+        setDraggedIndex(null);
+        setDragOverIndex(null);
+
+        saveCloudData(updatedList, mediaKpis);
+      };
+
+      const handleDragEnd = () => {
+        setDraggedIndex(null);
+        setDragOverIndex(null);
+      };
+
+      // KPI 卡片拖拉排序處理
+      const handleKpiDragStart = (e, kpiId) => {
+        setDraggedKpiId(kpiId);
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', kpiId);
+      };
+
+      const handleKpiDragOver = (e, kpiId) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        if (dragOverKpiId !== kpiId) {
+          setDragOverKpiId(kpiId);
+        }
+      };
+
+      const handleKpiDrop = (e, targetKpiId) => {
+        e.preventDefault();
+        if (!draggedKpiId || draggedKpiId === targetKpiId) {
+          setDraggedKpiId(null);
+          setDragOverKpiId(null);
+          return;
+        }
+
+        const fromIndex = mediaKpis.findIndex(k => k.id === draggedKpiId);
+        const toIndex = mediaKpis.findIndex(k => k.id === targetKpiId);
+
+        if (fromIndex === -1 || toIndex === -1) {
+          setDraggedKpiId(null);
+          setDragOverKpiId(null);
+          return;
+        }
+
+        const updatedKpis = [...mediaKpis];
+        const [movedKpi] = updatedKpis.splice(fromIndex, 1);
+        updatedKpis.splice(toIndex, 0, movedKpi);
+
+        setDraggedKpiId(null);
+        setDragOverKpiId(null);
+
+        saveCloudData(exhibitions, updatedKpis);
+      };
+
+      const handleKpiDragEnd = () => {
+        setDraggedKpiId(null);
+        setDragOverKpiId(null);
+      };
+
+      const handleToggleTimeline = (mediaName) => {
+        setExpandedTimelineMedia(prev => 
+          prev.includes(mediaName) ? prev.filter(name => name !== mediaName) : [...prev, mediaName]
+        );
+      };
+
+      const [activeTab, setActiveTab] = useState('exhibitions'); 
+
+      // 💡 依媒體視角多選狀態：預設全取消 (空陣列)
+      const [selectedMediaNames, setSelectedMediaNames] = useState([]);
+
+      const [isLoading, setIsLoading] = useState(false);
+      const [isSaving, setIsSaving] = useState(false);
+      const [syncStatus, setSyncStatus] = useState('尚未連線（請輸入 API 網址以載入資料）');
+
+      const [isModalOpen, setIsModalOpen] = useState(false);
+      const [editingExhibition, setEditingExhibition] = useState(null);
+
+      // 💡 新增 / 編輯 KPI 彈跳視窗狀態
+      const [isKpiModalOpen, setIsKpiModalOpen] = useState(false);
+      const [editingKpi, setEditingKpi] = useState(null);
+      const [kpiForm, setKpiForm] = useState({ year: '2027', name: '', targetKpi: '' });
+
+      const [formData, setFormData] = useState({
+        name: '',
+        department: '',
+        totalBudget: '',
+        year: '2027',
+        notes: '',
+        mediaItems: []
+      });
+
+      // 動態媒體清單
+      const dynamicMediaList = useMemo(() => {
+        const mediaSet = new Set(PRESET_MEDIA_LIST);
+        exhibitions.forEach(ex => {
+          (ex.mediaItems || []).forEach(item => {
+            if (item.name && item.name.trim() !== '') {
+              mediaSet.add(item.name.trim());
+            }
+          });
+        });
+        mediaKpis.forEach(kpi => {
+          if (kpi.name && kpi.name.trim() !== '') {
+            mediaSet.add(kpi.name.trim());
+          }
+        });
+        return Array.from(mediaSet);
+      }, [exhibitions, mediaKpis]);
+
+      // 💡 動態歷史活動名稱清單 (大小寫通用去重，保留首次出現的顯示名稱，同時瀏覽器 datalist 支援大小寫模糊搜尋)
+      const dynamicExhibitionNames = useMemo(() => {
+        const nameMap = new Map();
+        exhibitions.forEach(ex => {
+          if (ex.name && ex.name.trim() !== '') {
+            const cleanName = ex.name.trim();
+            const lowerKey = cleanName.toLowerCase();
+            if (!nameMap.has(lowerKey)) {
+              nameMap.set(lowerKey, cleanName);
+            }
+          }
+        });
+        return Array.from(nameMap.values()).sort((a, b) => a.localeCompare(b, 'zh-TW'));
+      }, [exhibitions]);
+
+      // 💡 動態歷史承辦單位清單 (自動擷取曾經輸入過的承辦單位)
+      const dynamicDepartments = useMemo(() => {
+        const deptSet = new Set();
+        exhibitions.forEach(ex => {
+          if (ex.department && ex.department.trim() !== '' && ex.department.trim() !== '未指定') {
+            deptSet.add(ex.department.trim());
+          }
+        });
+        return Array.from(deptSet).sort((a, b) => a.localeCompare(b, 'zh-TW'));
+      }, [exhibitions]);
+
+      // 取得所有出現過的年份清單 (由小到大排序：年份越小的越前面)
+      const availableYears = useMemo(() => {
+        const yearsSet = new Set();
+        exhibitions.forEach(ex => {
+          yearsSet.add(String(ex.year || '2027').trim());
+        });
+        mediaKpis.forEach(kpi => {
+          yearsSet.add(String(kpi.year || '2027').trim());
+        });
+        if (yearsSet.size === 0) {
+          yearsSet.add('2027');
+        }
+        return Array.from(yearsSet).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      }, [exhibitions, mediaKpis]);
+
+      // 確保預設選取年份在可用清單內
+      useEffect(() => {
+        if (availableYears.length > 0) {
+          if (!availableYears.includes(kpiSelectedYear)) {
+            setKpiSelectedYear(availableYears[0]);
+          }
+          if (!availableYears.includes(exhibitionSelectedYear)) {
+            setExhibitionSelectedYear(availableYears[0]);
+          }
+          if (!availableYears.includes(mediaSelectedYear)) {
+            setMediaSelectedYear(availableYears[0]);
+          }
+          if (dashboardSelectedYear !== 'ALL' && !availableYears.includes(dashboardSelectedYear)) {
+            setDashboardSelectedYear(availableYears[0]);
+          }
+        }
+      }, [availableYears]);
+
+      // 連線並讀取 Google Sheet 雲端資料
+      const fetchCloudData = async (targetUrl = gasUrl) => {
+        const cleanUrl = (targetUrl || '').trim();
+        if (!cleanUrl) {
+          setSyncStatus('尚未連線（請輸入 API 網址以載入資料）');
+          return;
+        }
+        if (!cleanUrl.startsWith('https://script.google.com/')) {
+          alert('請輸入正確的 Google Apps Script 網頁應用程式網址（以 https://script.google.com/ 開頭）');
+          return;
+        }
+
+        setIsLoading(true);
+        setSyncStatus('正在連線並同步雲端資料...');
+        try {
+          const res = await fetch(cleanUrl);
+          const data = await res.json();
+          if (Array.isArray(data)) {
+            setExhibitions(data);
+            setMediaKpis([]);
+          } else if (data && typeof data === 'object') {
+            setExhibitions(Array.isArray(data.exhibitions) ? data.exhibitions : []);
+            setMediaKpis(Array.isArray(data.mediaKpis) ? data.mediaKpis : []);
+          }
+          setSyncStatus('雲端資料已是最新狀態');
+        } catch (err) {
+          console.error('Fetch error:', err);
+          setSyncStatus('雲端連線失敗，請檢查 API 網址是否正確或權限是否已開啟');
+        } finally {
+          setIsLoading(false);
+        }
+      };
+
+      // 儲存資料至 Google Sheet 雲端資料庫
+      const saveCloudData = async (newExhibitions, newKpis = mediaKpis) => {
+        const cleanUrl = (gasUrl || '').trim();
+        if (!cleanUrl) {
+          alert('尚未設定 API 網址，請先貼上 GAS 網址並連線後再進行編輯！');
+          return;
+        }
+
+        setExhibitions(newExhibitions);
+        setMediaKpis(newKpis);
+
+        const payload = {
+          exhibitions: newExhibitions,
+          mediaKpis: newKpis
+        };
+
+        setIsSaving(true);
+        setSyncStatus('正在寫入 Google Sheet 雲端資料庫...');
+        try {
+          await fetch(cleanUrl, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          setSyncStatus('雲端共編資料庫同步成功！');
+        } catch (err) {
+          console.error('Save error:', err);
+          setSyncStatus('寫入失敗，請稍後再試');
+        } finally {
+          setIsSaving(false);
+        }
+      };
+
+      // 儲存並套用 API 網址
+      const handleConnectApi = (e) => {
+        e.preventDefault();
+        const trimmed = apiUrlInput.trim();
+        if (!trimmed) {
+          alert('請貼上 GAS Web App API 網址');
+          return;
+        }
+        if (!trimmed.startsWith('https://script.google.com/')) {
+          alert('網址格式不正確，請確認是否為 Google Apps Script 產生的網頁應用程式網址（https://script.google.com/...）');
+          return;
+        }
+        localStorage.setItem(STORAGE_API_KEY, trimmed);
+        setGasUrl(trimmed);
+        setIsApiModalOpen(false);
+        fetchCloudData(trimmed);
+      };
+
+      // 清除 API 網址並中斷連線（清空畫面資料）
+      const handleDisconnectApi = () => {
+        if (confirm('確定要清除本機記憶的 API 網址並中斷連線嗎？\n（中斷後畫面資料將立即清空，不影響 Google Sheet 雲端原檔）')) {
+          localStorage.removeItem(STORAGE_API_KEY);
+          setGasUrl('');
+          setApiUrlInput('');
+          setExhibitions([]);
+          setMediaKpis([]);
+          setSelectedMediaNames([]);
+          setIsApiModalOpen(false);
+          setSyncStatus('已中斷連線並清除本機 API 金鑰');
+        }
+      };
+
+      useEffect(() => {
+        if (gasUrl) {
+          fetchCloudData(gasUrl);
+        }
+      }, []);
+
+      // 「資料匯入」分頁當前檢視年份的展覽清單
+      const filteredYearExhibitions = useMemo(() => {
+        return exhibitions.filter(ex => String(ex.year || '2027').trim() === String(exhibitionSelectedYear).trim());
+      }, [exhibitions, exhibitionSelectedYear]);
+
+      // 全年度媒體採購池 (供 CSV 匯出使用)
+      const mediaProcurementPool = useMemo(() => {
+        const map = {};
+        exhibitions.forEach(ex => {
+          (ex.mediaItems || []).forEach(item => {
+            const mediaName = item.name ? item.name.trim() : '';
+            if (!mediaName) return;
+
+            if (!map[mediaName]) {
+              map[mediaName] = {
+                mediaName,
+                totalExhibitionBudget: 0,
+                totalPRRecommended: 0,
+                exhibitionsCount: 0,
+                participatingExhibitions: []
+              };
+            }
+
+            const exBudget = Number(item.exBudget) || 0;
+            const prBudget = Number(item.prBudget) || 0;
+
+            map[mediaName].totalExhibitionBudget += exBudget;
+            map[mediaName].totalPRRecommended += prBudget;
+            map[mediaName].exhibitionsCount += 1;
+            map[mediaName].participatingExhibitions.push({
+              exhibitionId: ex.id,
+              exhibitionName: ex.name,
+              department: ex.department,
+              year: String(ex.year || '2027').trim(),
+              exBudget,
+              prBudget,
+              startDate: item.startDate,
+              endDate: item.endDate
+            });
+          });
+        });
+
+        return Object.values(map).sort((a, b) => b.totalPRRecommended - a.totalPRRecommended);
+      }, [exhibitions]);
+
+      // 依選定年度過濾後的媒體採購池 (供「依媒體」分頁使用)
+      const yearlyMediaProcurementPool = useMemo(() => {
+        const map = {};
+        exhibitions
+          .filter(ex => String(ex.year || '2027').trim() === mediaSelectedYear)
+          .forEach(ex => {
+            (ex.mediaItems || []).forEach(item => {
+              const mediaName = item.name ? item.name.trim() : '';
+              if (!mediaName) return;
+
+              if (!map[mediaName]) {
+                map[mediaName] = {
+                  mediaName,
+                  totalExhibitionBudget: 0,
+                  totalPRRecommended: 0,
+                  exhibitionsCount: 0,
+                  participatingExhibitions: []
+                };
+              }
+
+              const exBudget = Number(item.exBudget) || 0;
+              const prBudget = Number(item.prBudget) || 0;
+
+              map[mediaName].totalExhibitionBudget += exBudget;
+              map[mediaName].totalPRRecommended += prBudget;
+              map[mediaName].exhibitionsCount += 1;
+              map[mediaName].participatingExhibitions.push({
+                exhibitionId: ex.id,
+                exhibitionName: ex.name,
+                department: ex.department,
+                year: String(ex.year || '2027').trim(),
+                exBudget,
+                prBudget,
+                startDate: item.startDate,
+                endDate: item.endDate
+              });
+            });
+          });
+
+        return Object.values(map).sort((a, b) => b.totalPRRecommended - a.totalPRRecommended);
+      }, [exhibitions, mediaSelectedYear]);
+
+      const selectedMediaGroupList = useMemo(() => {
+        return yearlyMediaProcurementPool.filter(m => selectedMediaNames.includes(m.mediaName));
+      }, [yearlyMediaProcurementPool, selectedMediaNames]);
+
+      const handleToggleMediaSelect = (mediaName) => {
+        setSelectedMediaNames(prev => 
+          prev.includes(mediaName) ? prev.filter(name => name !== mediaName) : [...prev, mediaName]
+        );
+      };
+
+      const handleSelectAllMedia = () => {
+        setSelectedMediaNames(yearlyMediaProcurementPool.map(m => m.mediaName));
+      };
+
+      const handleClearAllMedia = () => {
+        setSelectedMediaNames([]);
+      };
+
+      // 依選定年份計算 KPI 達成狀況 (對照同年份活動加總)
+      const calculatedMediaKpis = useMemo(() => {
+        const targetYear = String(kpiSelectedYear).trim();
+        const yearMediaTotals = {};
+        exhibitions
+          .filter(ex => String(ex.year || '2027').trim() === targetYear)
+          .forEach(ex => {
+            (ex.mediaItems || []).forEach(item => {
+              const name = item.name ? item.name.trim().toLowerCase() : '';
+              if (!name) return;
+              yearMediaTotals[name] = (yearMediaTotals[name] || 0) + (Number(item.prBudget) || 0);
+            });
+          });
+
+        return mediaKpis
+          .filter(kpi => String(kpi.year || '2027').trim() === targetYear)
+          .map(kpi => {
+            const allocatedAmount = yearMediaTotals[kpi.name.trim().toLowerCase()] || 0;
+            const target = Number(kpi.targetKpi) || 0;
+            const percentage = target > 0 ? Math.round((allocatedAmount / target) * 100) : 0;
+
+            return {
+              ...kpi,
+              allocatedAmount,
+              percentage
+            };
+          });
+      }, [mediaKpis, exhibitions, kpiSelectedYear]);
+
+      const handleDeleteMediaKpi = (id) => {
+        if (confirm('確定要刪除此媒體 KPI 追蹤嗎？')) {
+          const updatedKpis = mediaKpis.filter(k => k.id !== id);
+          saveCloudData(exhibitions, updatedKpis);
+        }
+      };
+
+      // 開啟新增或編輯 KPI 彈跳視窗
+      const handleOpenKpiModal = (kpi = null) => {
+        if (!gasUrl) {
+          alert('請先貼上 API 網址連線至 Google Sheet 資料庫！');
+          return;
+        }
+        if (kpi) {
+          setEditingKpi(kpi);
+          setKpiForm({
+            year: String(kpi.year || kpiSelectedYear),
+            name: kpi.name,
+            targetKpi: kpi.targetKpi
+          });
+        } else {
+          setEditingKpi(null);
+          setKpiForm({
+            year: String(kpiSelectedYear),
+            name: '',
+            targetKpi: ''
+          });
+        }
+        setIsKpiModalOpen(true);
+      };
+
+      const handleSaveKpi = (e) => {
+        e.preventDefault();
+        if (!kpiForm.name.trim() || !kpiForm.year.trim()) return;
+        const cleanYear = String(kpiForm.year).trim();
+        const cleanName = kpiForm.name.trim();
+        const targetVal = Number(kpiForm.targetKpi) || 0;
+
+        let updatedKpis = [];
+        if (editingKpi) {
+          updatedKpis = mediaKpis.map(k =>
+            k.id === editingKpi.id
+              ? { ...k, year: cleanYear, name: cleanName, targetKpi: targetVal }
+              : k
+          );
+        } else {
+          const newItem = {
+            id: 'KPI-' + Date.now(),
+            year: cleanYear,
+            name: cleanName,
+            targetKpi: targetVal
+          };
+          updatedKpis = [...mediaKpis, newItem];
+        }
+
+        saveCloudData(exhibitions, updatedKpis);
+        setKpiSelectedYear(cleanYear);
+        setIsKpiSectionExpanded(true);
+        setIsKpiModalOpen(false);
+      };
+
+      const handleOpenModal = (ex = null) => {
+        if (!gasUrl) {
+          alert('請先貼上 API 網址連線至 Google Sheet 資料庫！');
+          return;
+        }
+        if (ex) {
+          setEditingExhibition(ex);
+          setFormData({
+            name: ex.name || '',
+            department: ex.department || '',
+            totalBudget: ex.totalBudget || '',
+            year: String(ex.year || '2027'),
+            notes: ex.notes || '',
+            mediaItems: ex.mediaItems ? JSON.parse(JSON.stringify(ex.mediaItems)) : []
+          });
+        } else {
+          setEditingExhibition(null);
+          setFormData({
+            name: '',
+            department: '',
+            totalBudget: '',
+            year: exhibitionSelectedYear || '2027',
+            notes: '',
+            mediaItems: [
+              { id: Date.now().toString(), name: '工商時報', exBudget: '', prBudget: '', startDate: '', endDate: '' }
+            ]
+          });
+        }
+        setIsModalOpen(true);
+      };
+
+      const handleAddMediaRow = () => {
+        setFormData(prev => ({
+          ...prev,
+          mediaItems: [
+            ...prev.mediaItems,
+            { id: Date.now().toString(), name: '', exBudget: '', prBudget: '', startDate: '', endDate: '' }
+          ]
+        }));
+      };
+
+      const handleRemoveMediaRow = (id) => {
+        setFormData(prev => ({
+          ...prev,
+          mediaItems: prev.mediaItems.filter(item => item.id !== id)
+        }));
+      };
+
+      const handleMediaChange = (id, field, value) => {
+        setFormData(prev => ({
+          ...prev,
+          mediaItems: prev.mediaItems.map(item => {
+            if (item.id === id) {
+              const updated = { ...item, [field]: value };
+              if (field === 'exBudget' && (item.prBudget === '' || item.prBudget === item.exBudget)) {
+                updated.prBudget = value;
+              }
+              return updated;
+            }
+            return item;
+          })
+        }));
+      };
+
+      const handleSaveExhibition = (e) => {
+        e.preventDefault();
+        if (!formData.name || !formData.name.trim()) {
+          alert('請輸入活動名稱');
+          return;
+        }
+
+        const cleanYear = String(formData.year || '2027').trim();
+        const trimmedName = formData.name.trim();
+        // 💡 大小寫通用：若輸入的活動名稱與既有紀錄僅大小寫不同（例如 computex 與 COMPUTEX），自動沿用既有標準名稱
+        const matchedExistingName = dynamicExhibitionNames.find(
+          existing => existing.toLowerCase() === trimmedName.toLowerCase()
+        );
+        const finalName = matchedExistingName || trimmedName;
+
+        const newExhibition = {
+          id: editingExhibition ? editingExhibition.id : 'EX-' + Date.now(),
+          name: finalName,
+          department: (formData.department || '').trim() || '未指定',
+          totalBudget: Number(formData.totalBudget) || 0,
+          year: cleanYear,
+          notes: formData.notes || '',
+          mediaItems: formData.mediaItems.map(item => ({
+            ...item,
+            exBudget: Number(item.exBudget) || 0,
+            prBudget: Number(item.prBudget) || 0
+          }))
+        };
+
+        let updatedList = [];
+        if (editingExhibition) {
+          updatedList = exhibitions.map(ex => ex.id === editingExhibition.id ? newExhibition : ex);
+        } else {
+          updatedList = [...exhibitions, newExhibition];
+        }
+
+        saveCloudData(updatedList, mediaKpis);
+        setExhibitionSelectedYear(cleanYear);
+        setIsModalOpen(false);
+      };
+
+      const handleDeleteExhibition = (id) => {
+        if (confirm('確定要刪除此活動規劃嗎？')) {
+          const updatedList = exhibitions.filter(ex => ex.id !== id);
+          saveCloudData(updatedList, mediaKpis);
+        }
+      };
+
+      const handleExportCSV = () => {
+        if (mediaProcurementPool.length === 0) {
+          alert('目前沒有可匯出的媒體資料');
+          return;
+        }
+        let csvContent = "data:text/csv;charset=utf-8,\uFEFF";
+        csvContent += "媒體名稱,意向活動數,公關組建議規劃總金額,原預算總金額,參與活動明細\n";
+
+        mediaProcurementPool.forEach(m => {
+          const exList = m.participatingExhibitions.map(e => `${e.exhibitionName}(${e.year}年-${e.department})`).join('; ');
+          csvContent += `"${m.mediaName}",${m.exhibitionsCount},${m.totalPRRecommended},${m.totalExhibitionBudget},"${exList}"\n`;
+        });
+
+        const encodedUri = encodeURI(csvContent);
+        const link = document.createElement("a");
+        link.setAttribute("href", encodedUri);
+        link.setAttribute("download", `TAITRA_Media_Procurement_${new Date().toISOString().slice(0,10)}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      };
+
+      // 💡 儀表板依據選定年份過濾資料
+      const dashboardExhibitions = useMemo(() => {
+        if (dashboardSelectedYear === 'ALL') return exhibitions;
+        return exhibitions.filter(ex => String(ex.year || '2027').trim() === String(dashboardSelectedYear).trim());
+      }, [exhibitions, dashboardSelectedYear]);
+
+      const dashboardStats = useMemo(() => {
+        let grandExBudget = 0;
+        let grandPRBudget = 0;
+        let grandTotalBudgetLimit = 0;
+        const mediaSet = new Set();
+
+        dashboardExhibitions.forEach(ex => {
+          grandTotalBudgetLimit += Number(ex.totalBudget) || 0;
+          (ex.mediaItems || []).forEach(item => {
+            if (item.name && item.name.trim()) mediaSet.add(item.name.trim());
+            grandExBudget += Number(item.exBudget) || 0;
+            grandPRBudget += Number(item.prBudget) || 0;
+          });
+        });
+        return {
+          exhibitionsCount: dashboardExhibitions.length,
+          mediaCount: mediaSet.size,
+          grandExBudget,
+          grandPRBudget,
+          grandTotalBudgetLimit
+        };
+      }, [dashboardExhibitions]);
+
+      // 💡 跨年度比較 (YoY) 數據計算
+      const yearlySummaryComparison = useMemo(() => {
+        return availableYears.map((yr, idx) => {
+          const yearExs = exhibitions.filter(ex => String(ex.year || '2027').trim() === yr);
+          const totalLimit = yearExs.reduce((s, ex) => s + (Number(ex.totalBudget) || 0), 0);
+          let totalEx = 0;
+          let totalPR = 0;
+          const mediaSet = new Set();
+
+          yearExs.forEach(ex => {
+            (ex.mediaItems || []).forEach(item => {
+              if (item.name && item.name.trim()) mediaSet.add(item.name.trim());
+              totalEx += Number(item.exBudget) || 0;
+              totalPR += Number(item.prBudget) || 0;
+            });
+          });
+
+          let yoyPRChange = null;
+          if (idx > 0) {
+            const prevYr = availableYears[idx - 1];
+            const prevExs = exhibitions.filter(ex => String(ex.year || '2027').trim() === prevYr);
+            const prevPR = prevExs.reduce(
+              (s, ex) => s + (ex.mediaItems || []).reduce((ms, m) => ms + (Number(m.prBudget) || 0), 0),
+              0
+            );
+            if (prevPR > 0) {
+              yoyPRChange = Math.round(((totalPR - prevPR) / prevPR) * 100);
+            }
+          }
+
+          return {
+            year: yr,
+            exhibitionsCount: yearExs.length,
+            mediaCount: mediaSet.size,
+            totalLimit,
+            totalEx,
+            totalPR,
+            yoyPRChange
+          };
+        });
+      }, [exhibitions, availableYears]);
+
+      const normalizeActivityName = (name) => {
+        if (!name) return '';
+        return name.replace(/20\d{2}/g, '').replace(/\s+/g, ' ').trim();
+      };
+
+      // 💡 單一活動跨年度 series 整理（大小寫通用合併，例如 COMPUTEX / Computex / computex）
+      const uniqueActivitySeries = useMemo(() => {
+        const seriesMap = {};
+        exhibitions.forEach(ex => {
+          const displayBaseName = normalizeActivityName(ex.name) || ex.name.trim();
+          const seriesKey = displayBaseName.toLowerCase();
+          if (!seriesMap[seriesKey]) {
+            seriesMap[seriesKey] = {
+              seriesKey,
+              baseName: displayBaseName,
+              recordsByYear: {}
+            };
+          }
+          const yr = String(ex.year || '2027').trim();
+          if (!seriesMap[seriesKey].recordsByYear[yr]) {
+            seriesMap[seriesKey].recordsByYear[yr] = {
+              year: yr,
+              originalNames: [ex.name],
+              department: ex.department,
+              totalBudget: Number(ex.totalBudget) || 0,
+              exBudgetTotal: 0,
+              prBudgetTotal: 0,
+              mediaBreakdown: {}
+            };
+          } else {
+            if (!seriesMap[seriesKey].recordsByYear[yr].originalNames.includes(ex.name)) {
+              seriesMap[seriesKey].recordsByYear[yr].originalNames.push(ex.name);
+            }
+            seriesMap[seriesKey].recordsByYear[yr].totalBudget += Number(ex.totalBudget) || 0;
+          }
+
+          const targetRec = seriesMap[seriesKey].recordsByYear[yr];
+          (ex.mediaItems || []).forEach(item => {
+            const mName = item.name ? item.name.trim() : '';
+            const exB = Number(item.exBudget) || 0;
+            const prB = Number(item.prBudget) || 0;
+            targetRec.exBudgetTotal += exB;
+            targetRec.prBudgetTotal += prB;
+            if (mName) {
+              targetRec.mediaBreakdown[mName] = (targetRec.mediaBreakdown[mName] || 0) + prB;
+            }
+          });
+        });
+
+        return Object.values(seriesMap).sort((a, b) => a.baseName.localeCompare(b.baseName, 'zh-TW'));
+      }, [exhibitions]);
+
+      useEffect(() => {
+        if (uniqueActivitySeries.length > 0) {
+          const exists = uniqueActivitySeries.some(s => s.seriesKey === compareActivityKey);
+          if (!exists) {
+            setCompareActivityKey(uniqueActivitySeries[0].seriesKey);
+          }
+        }
+      }, [uniqueActivitySeries]);
+
+      const selectedSeriesDetail = useMemo(() => {
+        return uniqueActivitySeries.find(s => s.seriesKey === compareActivityKey) || null;
+      }, [uniqueActivitySeries, compareActivityKey]);
+
+      const mediaYearlyComparisonMatrix = useMemo(() => {
+        const mediaNamesSet = new Set();
+        exhibitions.forEach(ex => {
+          (ex.mediaItems || []).forEach(item => {
+            if (item.name && item.name.trim()) {
+              mediaNamesSet.add(item.name.trim());
+            }
+          });
+        });
+
+        const rows = Array.from(mediaNamesSet).map(mediaName => {
+          const byYear = {};
+          let grandTotalPR = 0;
+
+          availableYears.forEach(yr => {
+            let prSum = 0;
+            let exCount = 0;
+            exhibitions
+              .filter(ex => String(ex.year || '2027').trim() === yr)
+              .forEach(ex => {
+                const matchedItems = (ex.mediaItems || []).filter(
+                  item => item.name && item.name.trim().toLowerCase() === mediaName.toLowerCase()
+                );
+                if (matchedItems.length > 0) {
+                  exCount += 1;
+                  matchedItems.forEach(m => {
+                    prSum += Number(m.prBudget) || 0;
+                  });
+                }
+              });
+
+            byYear[yr] = { prSum, exCount };
+            grandTotalPR += prSum;
+          });
+
+          return {
+            mediaName,
+            byYear,
+            grandTotalPR
+          };
+        });
+
+        return rows.sort((a, b) => b.grandTotalPR - a.grandTotalPR);
+      }, [exhibitions, availableYears]);
+
+      const calculateTimelinePosition = (startStr, endStr, targetYear = '2027') => {
+        if (!startStr || !endStr) return { left: '0%', width: '100%', isPlaceholder: true };
+        const start = new Date(startStr);
+        const end = new Date(endStr);
+        const yearNum = /^\d{4}$/.test(String(targetYear)) ? String(targetYear) : '2027';
+        const minDate = new Date(`${yearNum}-01-01`);
+        const maxDate = new Date(`${yearNum}-12-31`);
+        const totalSpan = maxDate - minDate;
+        
+        let leftPercent = ((start - minDate) / totalSpan) * 100;
+        let widthPercent = ((end - start) / totalSpan) * 100;
+
+        if (leftPercent < 0) leftPercent = 0;
+        if (leftPercent > 100) leftPercent = 100;
+        if (widthPercent < 2) widthPercent = 2;
+        if (leftPercent + widthPercent > 100) widthPercent = 100 - leftPercent;
+
+        return { left: `${leftPercent}%`, width: `${widthPercent}%`, isPlaceholder: false };
+      };
+
+      return (
+        <div className="min-h-screen flex flex-col">
+          {/* Header */}
+          <header className="bg-slate-900 text-white shadow-md border-b border-slate-800 sticky top-0 z-30">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-wrap justify-between items-center gap-4">
+              <div className="flex items-center space-x-3">
+                <div className="bg-blue-600 p-2 rounded-lg text-white font-bold text-xl tracking-wider shadow">
+                  TAITRA
+                </div>
+                <div>
+                  <h1 className="text-lg font-bold leading-tight">外貿協會公關組</h1>
+                  <div className="flex items-center space-x-2 text-xs text-slate-400">
+                    <span>媒體採購與預算整合管理系統</span>
+                    {gasUrl ? (
+                      <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-1.5 py-0.5 rounded text-[10px]">
+                        ☁️ Google Sheet 已連線
+                      </span>
+                    ) : (
+                      <span className="bg-amber-500/20 text-amber-300 border border-amber-500/30 px-1.5 py-0.5 rounded text-[10px]">
+                        🔒 未連線（請輸入 API 網址）
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Tabs */}
+              <nav className="flex flex-wrap bg-slate-800 p-1 rounded-lg border border-slate-700 gap-1">
+                <button
+                  onClick={() => setActiveTab('exhibitions')}
+                  className={`px-3.5 py-1.5 rounded-md text-sm font-medium transition-all ${
+                    activeTab === 'exhibitions' ? 'bg-blue-600 text-white shadow' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  資料匯入
+                </button>
+                <button
+                  onClick={() => setActiveTab('media')}
+                  className={`px-3.5 py-1.5 rounded-md text-sm font-medium transition-all ${
+                    activeTab === 'media' ? 'bg-blue-600 text-white shadow' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  依媒體 (採購參考)
+                </button>
+                <button
+                  onClick={() => setActiveTab('compare')}
+                  className={`px-3.5 py-1.5 rounded-md text-sm font-medium transition-all ${
+                    activeTab === 'compare' ? 'bg-indigo-600 text-white shadow' : 'text-indigo-200 hover:text-white'
+                  }`}
+                >
+                  跨年度比較
+                </button>
+                <button
+                  onClick={() => setActiveTab('dashboard')}
+                  className={`px-3.5 py-1.5 rounded-md text-sm font-medium transition-all ${
+                    activeTab === 'dashboard' ? 'bg-blue-600 text-white shadow' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  總體數據儀表板
+                </button>
+              </nav>
+
+              {/* Actions & Status */}
+              <div className="flex items-center space-x-2">
+                <button
+                  onClick={() => {
+                    setApiUrlInput(gasUrl);
+                    setIsApiModalOpen(true);
+                  }}
+                  title="設定或中斷 Google Sheet API 連線網址"
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center space-x-1 border transition-all ${
+                    gasUrl
+                      ? 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border-emerald-700/60'
+                      : 'bg-amber-600 hover:bg-amber-500 text-white border-amber-500 shadow animate-pulse'
+                  }`}
+                >
+                  <span>🔗</span>
+                  <span>{gasUrl ? 'API 設定' : '貼上 API 連線'}</span>
+                </button>
+
+                {gasUrl && (
+                  <>
+                    <button
+                      onClick={() => fetchCloudData()}
+                      title="重新從 Google Sheet 抓取最新共編資料"
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center space-x-1"
+                    >
+                      <span>🔄</span>
+                      <span>{isLoading ? '同步中...' : '重新整理'}</span>
+                    </button>
+
+                    <button onClick={handleExportCSV} title="匯出 CSV 報表" className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1.5 rounded-lg text-xs font-medium">
+                      匯出
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 即時連線狀態標示條 */}
+            <div className="bg-slate-800/80 px-4 py-1 text-[11px] text-slate-300 flex justify-between items-center border-t border-slate-800">
+              <span>雲端狀態：{syncStatus}</span>
+              {isSaving && <span className="text-amber-400 font-bold">⚡ 正在寫入 Google Sheet...</span>}
+            </div>
+          </header>
+
+          {/* Main Content */}
+          <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+
+            {/* 🔒 尚未輸入 API 網址時的安全性引導畫面 */}
+            {!gasUrl && (
+              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-8 sm:p-12 max-w-xl mx-auto my-8">
+                <div className="w-14 h-14 bg-amber-50 text-amber-600 border border-amber-200 rounded-2xl flex items-center justify-center mx-auto mb-4 text-2xl">
+                  🔐
+                </div>
+                <h2 className="text-xl font-bold text-slate-800 text-center mb-2">
+                  請輸入 Google Sheet API 連線網址
+                </h2>
+                <p className="text-slate-500 text-xs text-center leading-relaxed mb-6">
+                  為確保單位資料安全，本系統不在程式碼中存放任何資料庫網址。<br />
+                  請貼上公關組專用的 Google Apps Script 網頁應用程式網址以載入資料。
+                </p>
+
+                <form onSubmit={handleConnectApi} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      GAS Web App API 網址
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      placeholder="https://script.google.com/macros/s/..."
+                      value={apiUrlInput}
+                      onChange={(e) => setApiUrlInput(e.target.value)}
+                      className="w-full text-sm p-3 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                    />
+                    <span className="text-[11px] text-slate-400 block mt-1.5">
+                      💡 網址僅會儲存在您目前使用的電腦瀏覽器本機中，不會上傳至公開網路；若使用公用電腦，離開前可點擊右上角「API 設定 → 中斷連線」清除。
+                    </span>
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="w-full bg-blue-600 hover:bg-blue-700 text-white py-3 rounded-xl font-bold text-sm shadow transition-all"
+                  >
+                    連線至 Google Sheet 資料庫
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {/* 已輸入 API 網址但目前資料庫為空 */}
+            {gasUrl && exhibitions.length === 0 && !isLoading && (
+              <div className="bg-white rounded-xl shadow-sm border border-slate-200 p-12 text-center my-8">
+                <div className="w-16 h-16 bg-blue-50 text-blue-600 rounded-full flex items-center justify-center mx-auto mb-4 font-bold text-2xl">
+                  📋
+                </div>
+                <h3 className="text-xl font-bold text-slate-800 mb-2">目前尚無活動媒體需求資料</h3>
+                <p className="text-slate-500 text-sm max-w-md mx-auto mb-6">
+                  點擊下方「新增活動」，所有輸入的資料都會自動即時同步給全組同仁！
+                </p>
+                <button onClick={() => handleOpenModal()} className="bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2.5 rounded-lg font-medium text-sm shadow">
+                  + 開始新增第一個活動廣宣需求
+                </button>
+              </div>
+            )}
+
+            {gasUrl && exhibitions.length > 0 && (
+              <>
+                {/* 1. 資料匯入 (預算分配管理頁面) */}
+                {activeTab === 'exhibitions' && (
+                  <div className="space-y-6">
+                    {/* 媒體年度 KPI 需求與分配追蹤區塊 (可收合 + 年份切換 + 彈窗新增 + 卡片拖拉排序) */}
+                    <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+                      <div 
+                        onClick={() => setIsKpiSectionExpanded(!isKpiSectionExpanded)}
+                        className="px-4 py-3 bg-slate-50 hover:bg-slate-100/80 transition-colors cursor-pointer flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 select-none"
+                      >
+                        <div className="flex items-center flex-wrap gap-2">
+                          <button type="button" className="text-xs bg-white text-slate-600 border border-slate-300 w-6 h-6 rounded-md font-bold flex items-center justify-center shadow-sm">
+                            {isKpiSectionExpanded ? "▼" : "▶"}
+                          </button>
+                          <h3 className="font-bold text-slate-800 text-base flex items-center">
+                            <span className="mr-1.5">🎯</span> 媒體年度 KPI 需求與預算分配追蹤
+                          </h3>
+                          
+                          {/* 年份選擇器 (點擊不觸發外層收合) */}
+                          <div onClick={(e) => e.stopPropagation()} className="flex items-center space-x-1 bg-white p-0.5 rounded-lg border border-slate-300 ml-1">
+                            {availableYears.map(yr => (
+                              <button
+                                key={yr}
+                                type="button"
+                                onClick={() => {
+                                  setKpiSelectedYear(yr);
+                                  setIsKpiSectionExpanded(true);
+                                }}
+                                className={`px-2 py-0.5 rounded text-xs font-bold transition-all ${
+                                  kpiSelectedYear === yr
+                                    ? 'bg-blue-600 text-white shadow-sm'
+                                    : 'text-slate-600 hover:bg-slate-100'
+                                }`}
+                              >
+                                {yr}年
+                              </button>
+                            ))}
+                          </div>
+
+                          <span className="text-xs text-slate-500 bg-slate-200/70 px-2 py-0.5 rounded-full font-medium">
+                            {calculatedMediaKpis.length} 個媒體追蹤中
+                          </span>
+                        </div>
+
+                        <div className="flex items-center space-x-3" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenKpiModal()}
+                            className="bg-blue-600 hover:bg-blue-700 text-white text-xs px-3 py-1.5 rounded-lg font-medium shadow-sm transition-all flex items-center"
+                          >
+                            <span className="mr-1 font-bold">+</span> 新增 KPI 追蹤
+                          </button>
+                        </div>
+                      </div>
+
+                      {isKpiSectionExpanded && (
+                        <div className="p-4 space-y-2">
+                          {calculatedMediaKpis.length > 0 ? (
+                            <>
+                              <div className="text-[11px] text-slate-400 text-right">
+                                💡 按住卡片左側「⋮⋮」可自由拖拉調整位置順序
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                                {calculatedMediaKpis.map(kpi => {
+                                  const isAchieved = kpi.allocatedAmount >= kpi.targetKpi;
+                                  const isDraggingKpi = draggedKpiId === kpi.id;
+                                  const isDragOverKpi = dragOverKpiId === kpi.id && draggedKpiId !== kpi.id;
+
+                                  return (
+                                    <div
+                                      key={kpi.id}
+                                      draggable
+                                      onDragStart={(e) => handleKpiDragStart(e, kpi.id)}
+                                      onDragOver={(e) => handleKpiDragOver(e, kpi.id)}
+                                      onDrop={(e) => handleKpiDrop(e, kpi.id)}
+                                      onDragEnd={handleKpiDragEnd}
+                                      className={`p-3 bg-slate-50 rounded-xl space-y-2 transition-all ${
+                                        isDraggingKpi
+                                          ? 'opacity-50 border-2 border-dashed border-blue-400'
+                                          : isDragOverKpi
+                                          ? 'border-2 border-blue-500 ring-2 ring-blue-100'
+                                          : 'border border-slate-200'
+                                      }`}
+                                    >
+                                      {/* 單行緊湊標題列：拖拉把手 + 媒體追蹤標籤 + 媒體名稱 + 右側編輯/刪除 */}
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center space-x-1.5 min-w-0">
+                                          <span
+                                            className="cursor-grab active:cursor-grabbing text-slate-400 hover:text-slate-600 px-0.5 rounded select-none font-bold text-xs"
+                                            title="按住拖拉換位子"
+                                          >
+                                            ⋮⋮
+                                          </span>
+                                          <span className="text-[11px] font-semibold bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded shrink-0">
+                                            媒體追蹤
+                                          </span>
+                                          <h4 className="font-bold text-slate-800 text-sm truncate" title={kpi.name}>
+                                            {kpi.name}
+                                          </h4>
+                                        </div>
+                                        <div className="flex items-center space-x-1 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() => handleOpenKpiModal(kpi)}
+                                            title="編輯"
+                                            className="text-slate-500 hover:text-blue-600 text-[11px] font-medium px-1.5 py-0.5 rounded bg-white border border-slate-200 shadow-sm"
+                                          >
+                                            ✏️ 編輯
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteMediaKpi(kpi.id)}
+                                            title="刪除"
+                                            className="text-slate-500 hover:text-rose-600 text-[11px] font-medium px-1.5 py-0.5 rounded bg-white border border-slate-200 shadow-sm"
+                                          >
+                                            刪除
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      {/* 金額數據區 */}
+                                      <div className="grid grid-cols-2 gap-2 text-xs bg-white px-2.5 py-1.5 rounded border border-slate-100">
+                                        <div>
+                                          <span className="text-slate-400 block text-[10px]">{kpiSelectedYear}年 KPI 目標</span>
+                                          <span className="font-bold text-slate-700">NT$ {kpi.targetKpi.toLocaleString()}</span>
+                                        </div>
+                                        <div>
+                                          <span className="text-slate-400 block text-[10px]">同年度已分配</span>
+                                          <span className={`font-bold ${isAchieved ? 'text-emerald-600' : 'text-blue-600'}`}>
+                                            NT$ {kpi.allocatedAmount.toLocaleString()}
+                                          </span>
+                                        </div>
+                                      </div>
+
+                                      {/* 達成率進度條 */}
+                                      <div>
+                                        <div className="flex justify-between text-[11px] text-slate-500 mb-0.5">
+                                          <span>達成率</span>
+                                          <span className="font-semibold">{kpi.percentage}%</span>
+                                        </div>
+                                        <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
+                                          <div className={`h-full rounded-full transition-all duration-500 ${isAchieved ? 'bg-emerald-500' : 'bg-blue-600'}`} style={{ width: `${Math.min(kpi.percentage, 100)}%` }}></div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </>
+                          ) : (
+                            <div className="text-center py-5 text-slate-400 text-xs bg-slate-50/50 rounded-lg border border-dashed border-slate-200">
+                              {kpiSelectedYear} 年度尚未設定任何媒體 KPI 需求，請點擊右上角「+ 新增 KPI 追蹤」。
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 活動需求列表 (使用年份按鈕切換每年活動條列，單一活動明細可展開/收合) */}
+                    <div className="space-y-4">
+                      <div className="bg-white p-3.5 rounded-xl shadow-sm border border-slate-200 flex flex-wrap justify-between items-center gap-3">
+                        <div className="flex items-center flex-wrap gap-2.5">
+                          <h3 className="font-bold text-slate-800 text-base flex items-center">
+                            <span className="mr-2">📋</span> 各活動媒體預算分配與需求明細
+                          </h3>
+
+                          {/* 年份按鈕切換器 (升冪排列) */}
+                          <div className="flex items-center space-x-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
+                            {availableYears.map(yr => {
+                              const count = exhibitions.filter(ex => String(ex.year || '2027').trim() === yr).length;
+                              return (
+                                <button
+                                  key={yr}
+                                  type="button"
+                                  onClick={() => setExhibitionSelectedYear(yr)}
+                                  className={`px-3 py-1 rounded-md text-xs font-bold transition-all flex items-center space-x-1 ${
+                                    exhibitionSelectedYear === yr
+                                      ? 'bg-blue-600 text-white shadow-sm'
+                                      : 'text-slate-600 hover:bg-white'
+                                  }`}
+                                >
+                                  <span>{yr}年</span>
+                                  <span className={`text-[10px] ${exhibitionSelectedYear === yr ? 'text-blue-100' : 'text-slate-400'}`}>
+                                    ({count})
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center space-x-3">
+                          <span className="text-xs text-slate-400 hidden sm:inline">
+                            💡 按住左側「⋮⋮」可上下拖曳排序；點擊「▶」展開活動明細
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenModal()}
+                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-1.5 rounded-lg text-xs font-medium flex items-center shadow-sm transition-all"
+                          >
+                            <span className="mr-1 text-sm font-bold">+</span> 新增活動
+                          </button>
+                        </div>
+                      </div>
+
+                      {filteredYearExhibitions.length > 0 ? (
+                        <div className="space-y-3">
+                          {filteredYearExhibitions.map((ex) => {
+                            const index = exhibitions.findIndex(item => item.id === ex.id);
+
+                            const isExExpanded = expandedExhibitions.includes(ex.id);
+                            const totalPRAllocated = (ex.mediaItems || []).reduce((sum, item) => sum + (Number(item.prBudget) || 0), 0);
+                            const maxBudget = ex.totalBudget || 0;
+                            const remainingBudget = maxBudget - totalPRAllocated;
+                            const isOverBudget = maxBudget > 0 && totalPRAllocated > maxBudget;
+
+                            const isDragging = draggedIndex === index;
+                            const isDragOver = dragOverIndex === index && draggedIndex !== index;
+
+                            return (
+                              <div
+                                key={ex.id}
+                                draggable
+                                onDragStart={(e) => handleDragStart(e, index)}
+                                onDragOver={(e) => handleDragOver(e, index)}
+                                onDrop={(e) => handleDrop(e, index)}
+                                onDragEnd={handleDragEnd}
+                                className={`bg-white rounded-xl shadow-sm overflow-hidden transition-all ${
+                                  isDragging ? 'opacity-50 border-2 border-dashed border-blue-400' : isDragOver ? 'border-2 border-blue-500' : 'border border-slate-200'
+                                }`}
+                              >
+                                <div className="py-2.5 px-4 bg-slate-50 border-b border-slate-200 flex flex-wrap justify-between items-center gap-3">
+                                  <div className="flex items-center space-x-2.5">
+                                    {/* 1. 拖拉按鈕 */}
+                                    <span className="cursor-grab active:cursor-grabbing text-slate-400 hover:text-slate-600 px-1 py-0.5 rounded select-none font-bold text-sm" title="按住拖曳排序">
+                                      ⋮⋮
+                                    </span>
+
+                                    {/* 2. 活動卡片本身的展開/收合按鈕 */}
+                                    <button onClick={() => handleToggleExhibitionExpand(ex.id)} className="text-xs bg-white hover:bg-slate-100 text-slate-600 border border-slate-300 w-6 h-6 rounded-md font-bold flex items-center justify-center shadow-sm">
+                                      {isExExpanded ? "▼" : "▶"}
+                                    </button>
+
+                                    {/* 3. 年份標註 (在活動展開收合按鈕之後、承辦單位之前) */}
+                                    <span className="px-2 py-0.5 rounded text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                      {ex.year || '2027'}年
+                                    </span>
+
+                                    {/* 4. 承辦單位 */}
+                                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-50 text-blue-700">
+                                      {ex.department}
+                                    </span>
+
+                                    {/* 5. 活動名稱 */}
+                                    <h3 className="text-base font-bold text-slate-800">{ex.name}</h3>
+                                  </div>
+
+                                  <div className="flex items-center space-x-4 flex-wrap text-sm">
+                                    <div>
+                                      <span className="text-slate-400 mr-1 text-xs">預算總額上限:</span>
+                                      <span className="font-extrabold text-slate-900">NT$ {maxBudget.toLocaleString()}</span>
+                                    </div>
+                                    <div>
+                                      <span className="text-slate-400 mr-1 text-xs">公關分配額度:</span>
+                                      <span className={`font-bold ${isOverBudget ? 'text-rose-600' : 'text-emerald-600'}`}>
+                                        NT$ {totalPRAllocated.toLocaleString()}
+                                      </span>
+                                    </div>
+                                    <div className="bg-white px-2.5 py-0.5 rounded-lg border border-slate-200">
+                                      <span className="text-slate-500 mr-1 text-xs">剩餘可用預算:</span>
+                                      <span className={`font-extrabold ${remainingBudget < 0 ? 'text-rose-600' : 'text-blue-600'}`}>
+                                        NT$ {remainingBudget.toLocaleString()}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center space-x-2 border-l border-slate-300 pl-3">
+                                      <button onClick={() => handleOpenModal(ex)} className="text-xs bg-slate-200/70 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded font-medium">✏️ 編輯</button>
+                                      <button onClick={() => handleDeleteExhibition(ex.id)} className="text-xs bg-rose-50 hover:bg-rose-100 text-rose-600 px-2.5 py-1 rounded font-medium">🗑️ 刪除</button>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {isExExpanded && (
+                                  <div className="p-6 grid grid-cols-1 lg:grid-cols-3 gap-6">
+                                    <div className="space-y-4 lg:col-span-1 border-b lg:border-b-0 lg:border-r border-slate-100 pb-4 lg:pr-6 flex flex-col justify-between">
+                                      <div>
+                                        {isOverBudget && (
+                                          <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 mb-3">
+                                            <span className="font-bold">⚠️ 超出預算上限：</span> NT$ {(totalPRAllocated - maxBudget).toLocaleString()}
+                                          </div>
+                                        )}
+                                      </div>
+                                      {ex.notes && (
+                                        <p className="text-xs text-slate-600 bg-amber-50/50 p-2.5 rounded border border-amber-100">
+                                          <span className="font-semibold block mb-0.5">備註：</span>{ex.notes}
+                                        </p>
+                                      )}
+                                    </div>
+                                    <div className="lg:col-span-2 overflow-x-auto">
+                                      <table className="w-full text-sm text-left text-slate-600">
+                                        <thead className="text-xs text-slate-700 uppercase bg-slate-100/80 border-b border-slate-200">
+                                          <tr>
+                                            <th className="px-3 py-2">擬投放媒體</th>
+                                            <th className="px-3 py-2 text-right">展覽處原預算</th>
+                                            <th className="px-3 py-2 text-right">公關組建議預算</th>
+                                            <th className="px-3 py-2">預計廣告走期</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-200">
+                                          {(ex.mediaItems || []).map(item => (
+                                            <tr key={item.id} className="hover:bg-slate-50">
+                                              <td className="px-3 py-2 font-semibold text-slate-800">{item.name}</td>
+                                              <td className="px-3 py-2 text-right text-slate-500">NT$ {(Number(item.exBudget) || 0).toLocaleString()}</td>
+                                              <td className="px-3 py-2 text-right font-bold text-blue-600">NT$ {(Number(item.prBudget) || 0).toLocaleString()}</td>
+                                              <td className="px-3 py-2 text-xs text-slate-500">
+                                                {item.startDate || item.endDate ? `${item.startDate || '未定'} ~ ${item.endDate || '未定'}` : '未定'}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="bg-white p-10 text-center rounded-xl text-slate-400 border border-slate-200 text-sm">
+                          {exhibitionSelectedYear} 年度尚無活動媒體預算資料。
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* 2. 依媒體 (支援年份切換 + 預設全取消) */}
+                {activeTab === 'media' && (
+                  <div className="space-y-6">
+                    <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                        <div className="flex items-center flex-wrap gap-2">
+                          <span className="text-sm font-bold text-slate-800 flex items-center">
+                            <span className="mr-1.5">📅</span> 選擇檢視年度：
+                          </span>
+                          <div className="flex items-center space-x-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
+                            {availableYears.map(yr => (
+                              <button
+                                key={yr}
+                                type="button"
+                                onClick={() => setMediaSelectedYear(yr)}
+                                className={`px-3 py-1 rounded-md text-xs font-bold transition-all ${
+                                  mediaSelectedYear === yr
+                                    ? 'bg-blue-600 text-white shadow-sm'
+                                    : 'text-slate-600 hover:bg-white'
+                                }`}
+                              >
+                                {yr}年
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center space-x-2">
+                          <button onClick={handleSelectAllMedia} className="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded border border-slate-300 font-medium">全選</button>
+                          <button onClick={handleClearAllMedia} className="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded border border-slate-300 font-medium">全取消</button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="text-xs font-semibold text-slate-500 block mb-2">
+                          🔍 勾選 {mediaSelectedYear} 年度想要同時比對的媒體：
+                        </span>
+                        {yearlyMediaProcurementPool.length > 0 ? (
+                          <div className="flex flex-wrap gap-2">
+                            {yearlyMediaProcurementPool.map(m => {
+                              const isSelected = selectedMediaNames.includes(m.mediaName);
+                              return (
+                                <button
+                                  key={m.mediaName}
+                                  onClick={() => handleToggleMediaSelect(m.mediaName)}
+                                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all flex items-center space-x-1.5 ${
+                                    isSelected ? 'bg-blue-600 border-blue-700 text-white shadow-sm' : 'bg-slate-50 border-slate-200 text-slate-500 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  <span>{isSelected ? '✓ ' : ''}{m.mediaName}</span>
+                                  <span className={`text-[10px] ${isSelected ? 'text-blue-100' : 'text-slate-400'}`}>({m.exhibitionsCount} 展)</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="text-xs text-slate-400 py-2">
+                            {mediaSelectedYear} 年度尚無任何媒體投放紀錄。
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {selectedMediaGroupList.length > 0 ? (
+                      <div className="space-y-6">
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                          {selectedMediaGroupList.map(m => (
+                            <div key={m.mediaName} className="bg-gradient-to-br from-slate-900 to-slate-800 text-white p-5 rounded-xl shadow-md space-y-3">
+                              <div className="flex justify-between items-center border-b border-slate-700 pb-2">
+                                <h3 className="text-lg font-bold text-white">{m.mediaName}</h3>
+                                <span className="text-xs bg-blue-500/20 text-blue-300 border border-blue-500/30 px-2 py-0.5 rounded-full">
+                                  {mediaSelectedYear}年 · {m.exhibitionsCount} 個展覽
+                                </span>
+                              </div>
+                              <div className="space-y-2">
+                                <div>
+                                  <span className="text-xs text-slate-400 block">{mediaSelectedYear} 年度公關組建議預算總額</span>
+                                  <span className="text-2xl font-extrabold text-blue-400">NT$ {m.totalPRRecommended.toLocaleString()}</span>
+                                </div>
+                                {(() => {
+                                  const matchedKpi = mediaKpis.find(
+                                    k =>
+                                      k.name.trim().toLowerCase() === m.mediaName.toLowerCase() &&
+                                      String(k.year || '2027').trim() === mediaSelectedYear
+                                  );
+                                  const targetVal = matchedKpi ? Number(matchedKpi.targetKpi) || 0 : 0;
+                                  return (
+                                    <div className="flex justify-between items-center text-xs pt-1 border-t border-slate-700/60 text-slate-300">
+                                      <span>{mediaSelectedYear} 年度 KPI 目標：</span>
+                                      <span className="font-bold text-amber-300">NT$ {targetVal.toLocaleString()}</span>
+                                    </div>
+                                  );
+                                })()}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="space-y-6">
+                          <h4 className="font-bold text-slate-800 text-base">📋 {mediaSelectedYear} 年度各媒體投放明細比對</h4>
+                          {selectedMediaGroupList.map(m => {
+                            const isTimelineExpanded = expandedTimelineMedia.includes(m.mediaName);
+                            const sortedExhibitions = [...m.participatingExhibitions].sort((a, b) => b.prBudget - a.prBudget);
+
+                            return (
+                              <div key={m.mediaName} className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+                                <div className="p-4 bg-slate-100 border-b border-slate-200 flex flex-wrap justify-between items-center gap-2">
+                                  <div className="flex items-center space-x-2">
+                                    <span className="w-2.5 h-2.5 rounded-full bg-blue-600"></span>
+                                    <h3 className="font-bold text-slate-800 text-base">{m.mediaName}</h3>
+                                  </div>
+                                  <div className="flex items-center space-x-2">
+                                    <button onClick={() => handleToggleTimeline(m.mediaName)} className="text-xs px-2.5 py-1 rounded bg-white border border-slate-300 text-slate-600 hover:bg-slate-50 font-medium">
+                                      📊 {isTimelineExpanded ? '收合甘特圖' : '檢視甘特圖'}
+                                    </button>
+                                    <div className="text-xs font-bold text-blue-700 bg-blue-50 border border-blue-200 px-3 py-1 rounded-full">
+                                      總計：NT$ {m.totalPRRecommended.toLocaleString()}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {isTimelineExpanded && (
+                                  <div className="p-4 bg-slate-50 border-b border-slate-200 space-y-2">
+                                    <div className="flex justify-between text-[10px] text-slate-400 font-mono border-b pb-1">
+                                      <span>01月</span><span>03月</span><span>05月</span><span>07月</span><span>09月</span><span>11月</span><span>12月</span>
+                                    </div>
+                                    {sortedExhibitions.map((item, idx) => {
+                                      const pos = calculateTimelinePosition(item.startDate, item.endDate, mediaSelectedYear);
+                                      return (
+                                        <div key={idx} className="space-y-1">
+                                          <div className="text-[11px] font-bold text-slate-700">{item.exhibitionName} <span className="text-slate-400">({item.year}年)</span></div>
+                                          <div className="relative h-6 bg-slate-100 rounded border">
+                                            {!pos.isPlaceholder && (
+                                              <div className="absolute h-full bg-blue-600/85 rounded" style={{ left: pos.left, width: pos.width }}></div>
+                                            )}
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                <table className="w-full text-sm text-left text-slate-600">
+                                  <thead className="text-xs uppercase bg-slate-50 border-b">
+                                    <tr>
+                                      <th className="px-4 py-3">展覽名稱</th>
+                                      <th className="px-4 py-3">年份</th>
+                                      <th className="px-4 py-3">承辦單位</th>
+                                      <th className="px-4 py-3 text-right">展覽處原預算</th>
+                                      <th className="px-4 py-3 text-right">公關組建議金額</th>
+                                      <th className="px-4 py-3">走期</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y">
+                                    {sortedExhibitions.map((item, idx) => (
+                                      <tr key={idx} className="hover:bg-slate-50">
+                                        <td className="px-4 py-3 font-semibold text-slate-800">{item.exhibitionName}</td>
+                                        <td className="px-4 py-3 text-xs"><span className="bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded font-bold">{item.year}年</span></td>
+                                        <td className="px-4 py-3 text-xs"><span className="bg-slate-100 px-2 py-0.5 rounded border">{item.department}</span></td>
+                                        <td className="px-4 py-3 text-right text-slate-500">NT$ {item.exBudget.toLocaleString()}</td>
+                                        <td className="px-4 py-3 text-right font-bold text-blue-600">NT$ {item.prBudget.toLocaleString()}</td>
+                                        <td className="px-4 py-3 text-xs text-slate-500">{item.startDate || '未定'} ~ {item.endDate || '未定'}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bg-white p-12 text-center rounded-xl text-slate-400 border border-slate-200">
+                        目前預設為全取消狀態。請在上方勾選 {mediaSelectedYear} 年度想要比對的媒體。
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 3. 跨年度比較 (位於「依媒體」之後、「儀表板」之前) */}
+                {activeTab === 'compare' && (
+                  <div className="space-y-6">
+                    {/* 區塊一：年度全活動總媒體預算量比較 */}
+                    <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
+                      <div>
+                        <h3 className="font-bold text-slate-800 text-base flex items-center">
+                          <span className="mr-2">📊</span> 1. 年度全活動總媒體預算量比較
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-1">
+                          彙整各年度所有登錄活動的預算上限總額、展覽處原預算總額及公關組建議分配總額，並自動計算年度成長率 (YoY)。
+                        </p>
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-sm text-left text-slate-600 border border-slate-200 rounded-lg overflow-hidden">
+                          <thead className="text-xs uppercase bg-slate-100 text-slate-700 border-b border-slate-200">
+                            <tr>
+                              <th className="px-4 py-3 whitespace-nowrap">年度</th>
+                              <th className="px-4 py-3 text-center whitespace-nowrap">登錄活動數</th>
+                              <th className="px-4 py-3 text-center whitespace-nowrap">合作媒體數</th>
+                              <th className="px-4 py-3 text-right whitespace-nowrap">預算總額上限</th>
+                              <th className="px-4 py-3 text-right whitespace-nowrap">展覽處原預算加總</th>
+                              <th className="px-4 py-3 text-right whitespace-nowrap">公關組建議分配總額</th>
+                              <th className="px-4 py-3 text-right whitespace-nowrap">公關分配 YoY 變化</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200">
+                            {yearlySummaryComparison.map(row => (
+                              <tr key={row.year} className="hover:bg-slate-50">
+                                <td className="px-4 py-3 font-bold text-indigo-700 whitespace-nowrap">{row.year} 年</td>
+                                <td className="px-4 py-3 text-center font-medium whitespace-nowrap">{row.exhibitionsCount} 展</td>
+                                <td className="px-4 py-3 text-center font-medium whitespace-nowrap">{row.mediaCount} 家</td>
+                                <td className="px-4 py-3 text-right text-slate-700 font-semibold whitespace-nowrap">NT$ {row.totalLimit.toLocaleString()}</td>
+                                <td className="px-4 py-3 text-right text-slate-500 whitespace-nowrap">NT$ {row.totalEx.toLocaleString()}</td>
+                                <td className="px-4 py-3 text-right font-extrabold text-blue-600 whitespace-nowrap">NT$ {row.totalPR.toLocaleString()}</td>
+                                <td className="px-4 py-3 text-right text-xs font-bold whitespace-nowrap">
+                                  {row.yoyPRChange === null ? (
+                                    <span className="text-slate-400">基準年</span>
+                                  ) : row.yoyPRChange > 0 ? (
+                                    <span className="text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded">▲ +{row.yoyPRChange}%</span>
+                                  ) : row.yoyPRChange < 0 ? (
+                                    <span className="text-rose-600 bg-rose-50 px-2 py-0.5 rounded">▼ {row.yoyPRChange}%</span>
+                                  ) : (
+                                    <span className="text-slate-500">0% (持平)</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* 區塊二：單一特定活動年度預算量比較 */}
+                    <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
+                      <div className="flex flex-wrap justify-between items-center gap-3 border-b border-slate-100 pb-3">
+                        <div>
+                          <h3 className="font-bold text-slate-800 text-base flex items-center">
+                            <span className="mr-2">🎯</span> 2. 單一特定活動年度預算量比較
+                          </h3>
+                          <p className="text-xs text-slate-500 mt-1">
+                            選擇特定活動（系統會自動將不同年份的同名/同系列活動對齊比較，大小寫通用），檢視各年度預算規模與媒體組合變化。
+                          </p>
+                        </div>
+
+                        <div className="flex items-center space-x-2">
+                          <label className="text-xs font-semibold text-slate-600">選擇活動：</label>
+                          <select
+                            value={compareActivityKey}
+                            onChange={(e) => setCompareActivityKey(e.target.value)}
+                            className="text-sm font-bold text-slate-800 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 focus:ring-blue-500"
+                          >
+                            {uniqueActivitySeries.map(series => (
+                              <option key={series.seriesKey} value={series.seriesKey}>
+                                {series.baseName}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      {selectedSeriesDetail && (
+                        <div className="space-y-4">
+                          {/* 各年度並排摘要卡片 */}
+                          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                            {availableYears.map(yr => {
+                              const rec = selectedSeriesDetail.recordsByYear[yr];
+                              if (!rec) {
+                                return (
+                                  <div key={yr} className="p-4 rounded-xl border border-dashed border-slate-200 bg-slate-50/50 flex flex-col justify-center items-center text-center text-slate-400">
+                                    <span className="text-xs font-bold mb-1">{yr} 年度</span>
+                                    <span className="text-xs">尚無此活動登錄資料</span>
+                                  </div>
+                                );
+                              }
+
+                              const mediaEntries = Object.entries(rec.mediaBreakdown).sort((a, b) => b[1] - a[1]);
+
+                              return (
+                                <div key={yr} className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
+                                  <div className="flex justify-between items-center border-b border-slate-200 pb-2">
+                                    <span className="px-2.5 py-0.5 rounded bg-indigo-600 text-white text-xs font-bold">
+                                      {yr} 年度
+                                    </span>
+                                    <span className="text-xs text-slate-500">{rec.department}</span>
+                                  </div>
+
+                                  <div>
+                                    <div className="text-xs font-bold text-slate-700 truncate" title={rec.originalNames.join(' / ')}>
+                                      {rec.originalNames.join(' / ')}
+                                    </div>
+                                  </div>
+
+                                  <div className="grid grid-cols-2 gap-2 bg-white p-2.5 rounded-lg border border-slate-100 text-xs">
+                                    <div>
+                                      <span className="text-slate-400 block text-[10px]">預算總額上限</span>
+                                      <span className="font-bold text-slate-800">NT$ {rec.totalBudget.toLocaleString()}</span>
+                                    </div>
+                                    <div>
+                                      <span className="text-slate-400 block text-[10px]">公關建議分配總額</span>
+                                      <span className="font-extrabold text-blue-600">NT$ {rec.prBudgetTotal.toLocaleString()}</span>
+                                    </div>
+                                  </div>
+
+                                  <div className="space-y-1">
+                                    <span className="text-[11px] font-semibold text-slate-500 block">各媒體分配明細：</span>
+                                    {mediaEntries.length > 0 ? (
+                                      <div className="bg-white rounded border border-slate-100 divide-y divide-slate-100 text-xs">
+                                        {mediaEntries.map(([mName, amt]) => (
+                                          <div key={mName} className="flex justify-between px-2.5 py-1.5">
+                                            <span className="text-slate-700 font-medium">{mName}</span>
+                                            <span className="font-bold text-slate-800">NT$ {amt.toLocaleString()}</span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <div className="text-[11px] text-slate-400">無媒體明細</div>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 區塊三：媒體被投放歷年預算量比較（首欄凍結 + 支援多年份橫向滑動） */}
+                    <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
+                      <div className="flex flex-wrap justify-between items-center gap-2">
+                        <h3 className="font-bold text-slate-800 text-base flex items-center">
+                          <span className="mr-2">📰</span> 3. 媒體被投放歷年預算量比較 (依公關組建議分配金額)
+                        </h3>
+                        {availableYears.length > 4 && (
+                          <span className="text-[11px] text-slate-400">
+                            ↔️ 年份較多時可左右滑動檢視（左側媒體名稱已自動固定）
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                        <table className="w-full text-sm text-left text-slate-600">
+                          <thead className="text-xs uppercase bg-slate-100 text-slate-700 border-b border-slate-200">
+                            <tr>
+                              <th className="px-4 py-3 sticky left-0 z-10 bg-slate-100 border-r border-slate-200 whitespace-nowrap">
+                                媒體名稱
+                              </th>
+                              {availableYears.map(yr => (
+                                <th key={yr} className="px-4 py-3 text-right whitespace-nowrap min-w-[140px]">
+                                  {yr} 年度投放額
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200">
+                            {mediaYearlyComparisonMatrix.map(row => (
+                              <tr key={row.mediaName} className="group hover:bg-slate-50">
+                                <td className="px-4 py-3 font-bold text-slate-800 sticky left-0 z-10 bg-white group-hover:bg-slate-50 border-r border-slate-200 whitespace-nowrap">
+                                  {row.mediaName}
+                                </td>
+                                {availableYears.map((yr, idx) => {
+                                  const cell = row.byYear[yr] || { prSum: 0, exCount: 0 };
+                                  let diffBadge = null;
+                                  if (idx > 0) {
+                                    const prevCell = row.byYear[availableYears[idx - 1]] || { prSum: 0 };
+                                    if (prevCell.prSum > 0 && cell.prSum > 0) {
+                                      const pct = Math.round(((cell.prSum - prevCell.prSum) / prevCell.prSum) * 100);
+                                      if (pct > 0) {
+                                        diffBadge = <span className="text-[10px] text-emerald-600 ml-1">(+{pct}%)</span>;
+                                      } else if (pct < 0) {
+                                        diffBadge = <span className="text-[10px] text-rose-600 ml-1">({pct}%)</span>;
+                                      }
+                                    }
+                                  }
+
+                                  return (
+                                    <td key={yr} className="px-4 py-3 text-right whitespace-nowrap">
+                                      {cell.prSum > 0 ? (
+                                        <div>
+                                          <span className="font-bold text-blue-600">NT$ {cell.prSum.toLocaleString()}</span>
+                                          {diffBadge}
+                                          <span className="block text-[10px] text-slate-400">({cell.exCount} 展)</span>
+                                        </div>
+                                      ) : (
+                                        <span className="text-slate-300 text-xs">-</span>
+                                      )}
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* 4. 總體數據儀表板 (支援年份切換查看單一年度資料) */}
+                {activeTab === 'dashboard' && (
+                  <div className="space-y-6">
+                    {/* 年度切換列 */}
+                    <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200 flex flex-wrap justify-between items-center gap-3">
+                      <div className="flex items-center flex-wrap gap-2">
+                        <span className="text-sm font-bold text-slate-800 flex items-center">
+                          <span className="mr-1.5">📅</span> 儀表板檢視年度：
+                        </span>
+                        <div className="flex items-center space-x-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
+                          {availableYears.map(yr => (
+                            <button
+                              key={yr}
+                              type="button"
+                              onClick={() => setDashboardSelectedYear(yr)}
+                              className={`px-3 py-1 rounded-md text-xs font-bold transition-all ${
+                                dashboardSelectedYear === yr
+                                  ? 'bg-blue-600 text-white shadow-sm'
+                                  : 'text-slate-600 hover:bg-white'
+                              }`}
+                            >
+                              {yr}年
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => setDashboardSelectedYear('ALL')}
+                            className={`px-3 py-1 rounded-md text-xs font-bold transition-all ${
+                              dashboardSelectedYear === 'ALL'
+                                ? 'bg-slate-800 text-white shadow-sm'
+                                : 'text-slate-600 hover:bg-white'
+                            }`}
+                          >
+                            全部年度
+                          </button>
+                        </div>
+                      </div>
+
+                      <span className="text-xs text-slate-500">
+                        目前顯示：<strong className="text-blue-600">{dashboardSelectedYear === 'ALL' ? '所有登錄年度合計' : `${dashboardSelectedYear} 年度單一年度數據`}</strong>
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                      <div className="bg-white p-5 rounded-xl shadow-sm border border-slate-200">
+                        <span className="text-xs font-semibold text-slate-500">登錄展覽總數</span>
+                        <div className="text-2xl font-bold text-slate-800 mt-1">{dashboardStats.exhibitionsCount} 個展覽</div>
+                      </div>
+                      <div className="bg-white p-5 rounded-xl shadow-sm border border-slate-200">
+                        <span className="text-xs font-semibold text-slate-500">涵蓋媒體總數</span>
+                        <div className="text-2xl font-bold text-slate-800 mt-1">{dashboardStats.mediaCount} 家媒體</div>
+                      </div>
+                      <div className="bg-white p-5 rounded-xl shadow-sm border border-slate-200">
+                        <span className="text-xs font-semibold text-slate-500">預算總額上限合計</span>
+                        <div className="text-2xl font-bold text-indigo-600 mt-1">NT$ {dashboardStats.grandTotalBudgetLimit.toLocaleString()}</div>
+                      </div>
+                      <div className="bg-white p-5 rounded-xl shadow-sm border border-slate-200">
+                        <span className="text-xs font-semibold text-slate-500">展覽處需求加總</span>
+                        <div className="text-2xl font-bold text-blue-600 mt-1">NT$ {dashboardStats.grandExBudget.toLocaleString()}</div>
+                      </div>
+                      <div className="bg-white p-5 rounded-xl shadow-sm border border-slate-200">
+                        <span className="text-xs font-semibold text-slate-500">公關組建議加總</span>
+                        <div className="text-2xl font-bold text-emerald-600 mt-1">NT$ {dashboardStats.grandPRBudget.toLocaleString()}</div>
+                      </div>
+                    </div>
+
+                    <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
+                      <h3 className="font-bold text-slate-800 text-base">
+                        📊 {dashboardSelectedYear === 'ALL' ? '全館各展覽' : `${dashboardSelectedYear} 年度各展覽`}媒體廣告投放走期甘特圖
+                      </h3>
+                      <div className="border border-slate-200 rounded-lg p-4 bg-slate-50/50 space-y-3">
+                        <div className="flex justify-between text-[11px] text-slate-400 border-b pb-2 font-mono">
+                          <span>01月</span><span>03月</span><span>05月</span><span>07月</span><span>09月</span><span>11月</span><span>12月</span>
+                        </div>
+                        {dashboardExhibitions.length > 0 ? (
+                          <div className="space-y-4">
+                            {dashboardExhibitions.map(ex => (
+                              <div key={ex.id} className="space-y-1.5 border-b pb-3">
+                                <div className="text-xs font-bold text-slate-800">{ex.name} <span className="font-normal text-slate-500">({ex.year || '2027'}年 - {ex.department})</span></div>
+                                <div className="space-y-1">
+                                  {(ex.mediaItems || []).map((item, idx) => {
+                                    const pos = calculateTimelinePosition(item.startDate, item.endDate, ex.year || '2027');
+                                    return (
+                                      <div key={idx} className="relative h-6 bg-slate-200/60 rounded flex items-center px-2">
+                                        <span className="text-[11px] font-semibold text-slate-700 z-10 truncate w-1/3">{item.name}</span>
+                                        <div className="absolute inset-y-1 right-2 left-1/3 bg-slate-100 rounded overflow-hidden">
+                                          {!pos.isPlaceholder && (
+                                            <div className="absolute h-full bg-blue-600/85 rounded" style={{ left: pos.left, width: pos.width }}></div>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-center py-8 text-xs text-slate-400">
+                            此年度尚無展覽走期資料。
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </main>
+
+          {/* 🔗 API 連線設定 / 登出清除視窗 Modal */}
+          {isApiModalOpen && (
+            <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-white rounded-2xl shadow-xl max-w-lg w-full overflow-hidden">
+                <div className="p-5 bg-slate-50 border-b flex justify-between items-center">
+                  <h3 className="font-bold text-slate-800 text-base flex items-center">
+                    <span className="mr-2">🔗</span> Google Sheet API 連線設定
+                  </h3>
+                  <button type="button" onClick={() => setIsApiModalOpen(false)} className="text-slate-400 font-bold text-xl px-2">✕</button>
+                </div>
+                <form onSubmit={handleConnectApi} className="p-6 space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      GAS Web App API 網址 *
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      placeholder="https://script.google.com/macros/s/..."
+                      value={apiUrlInput}
+                      onChange={(e) => setApiUrlInput(e.target.value)}
+                      className="w-full text-sm p-2.5 bg-slate-50 border border-slate-300 rounded-lg focus:ring-blue-500"
+                    />
+                    <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+                      系統採用本機記憶機制，網址僅儲存在您這台電腦的瀏覽器中，不會暴露在網頁原始碼內。
+                    </p>
+                  </div>
+
+                  <div className="pt-2 flex flex-wrap justify-between items-center gap-2 border-t border-slate-100">
+                    {gasUrl ? (
+                      <button
+                        type="button"
+                        onClick={handleDisconnectApi}
+                        className="px-3 py-2 text-xs bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-lg font-semibold"
+                      >
+                        🗑️ 清除網址並中斷連線
+                      </button>
+                    ) : (
+                      <span></span>
+                    )}
+
+                    <div className="flex items-center space-x-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsApiModalOpen(false)}
+                        className="px-4 py-2 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-lg shadow font-medium"
+                      >
+                        儲存並連線
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* 新增 / 編輯 KPI 彈跳視窗 Modal */}
+          {isKpiModalOpen && (
+            <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-white rounded-2xl shadow-xl max-w-md w-full overflow-hidden">
+                <div className="p-5 bg-slate-50 border-b flex justify-between items-center">
+                  <h3 className="font-bold text-slate-800 text-base">
+                    {editingKpi ? '✏️ 編輯媒體 KPI 追蹤' : '➕ 新增媒體 KPI 追蹤'}
+                  </h3>
+                  <button type="button" onClick={() => setIsKpiModalOpen(false)} className="text-slate-400 font-bold text-xl px-2">✕</button>
+                </div>
+                <form onSubmit={handleSaveKpi} className="p-6 space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">所屬年份 * (可自行輸入)</label>
+                    <input
+                      type="text"
+                      list="year-presets"
+                      required
+                      placeholder="例如：2027"
+                      value={kpiForm.year}
+                      onChange={(e) => setKpiForm({ ...kpiForm, year: e.target.value })}
+                      className="w-full text-sm p-2.5 bg-slate-50 border rounded-lg focus:ring-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">媒體名稱 *</label>
+                    <input
+                      type="text"
+                      list="media-presets"
+                      required
+                      placeholder="例如：自由時報"
+                      value={kpiForm.name}
+                      onChange={(e) => setKpiForm({ ...kpiForm, name: e.target.value })}
+                      className="w-full text-sm p-2.5 bg-slate-50 border rounded-lg focus:ring-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">年度 KPI 目標 (NT$) *</label>
+                    <input
+                      type="number"
+                      required
+                      placeholder="例如：100000"
+                      value={kpiForm.targetKpi}
+                      onChange={(e) => setKpiForm({ ...kpiForm, targetKpi: e.target.value })}
+                      className="w-full text-sm p-2.5 bg-slate-50 border rounded-lg focus:ring-blue-500"
+                    />
+                  </div>
+                  <div className="pt-2 flex justify-end space-x-2">
+                    <button type="button" onClick={() => setIsKpiModalOpen(false)} className="px-4 py-2 text-xs text-slate-600 hover:bg-slate-100 rounded-lg">取消</button>
+                    <button type="submit" className="px-4 py-2 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded-lg shadow font-medium">儲存</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* 新增 / 編輯展覽 Modal */}
+          {isModalOpen && (
+            <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+              <div className="bg-white rounded-2xl shadow-xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+                <div className="p-5 bg-slate-50 border-b flex justify-between items-center">
+                  <h3 className="font-bold text-slate-800 text-lg">{editingExhibition ? '✏️ 編輯活動媒體需求' : '➕ 新增活動媒體需求'}</h3>
+                  <button type="button" onClick={() => setIsModalOpen(false)} className="text-slate-400 font-bold text-xl px-2">✕</button>
+                </div>
+                <form onSubmit={handleSaveExhibition} className="p-6 overflow-y-auto space-y-6 flex-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+                    <div className="sm:col-span-1">
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">所屬年份 * (可自填)</label>
+                      <input
+                        type="text"
+                        list="year-presets"
+                        required
+                        placeholder="例如：2027"
+                        value={formData.year}
+                        onChange={(e) => setFormData({ ...formData, year: e.target.value })}
+                        className="w-full text-sm p-2.5 bg-slate-50 border rounded-lg focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-1">
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">活動名稱 * (大小寫通用)</label>
+                      <input
+                        type="text"
+                        list="exhibition-name-presets"
+                        required
+                        placeholder="COMPUTEX"
+                        value={formData.name}
+                        onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                        className="w-full text-sm p-2.5 bg-slate-50 border rounded-lg focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-1">
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">承辦單位 * (可選舊單位)</label>
+                      <input
+                        type="text"
+                        list="department-presets"
+                        placeholder="展覽處展一組"
+                        value={formData.department}
+                        onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                        className="w-full text-sm p-2.5 bg-slate-50 border rounded-lg focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-1">
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">預算總額上限 (NT$)</label>
+                      <input type="number" placeholder="1000000" value={formData.totalBudget} onChange={(e) => setFormData({ ...formData, totalBudget: e.target.value })} className="w-full text-sm p-2.5 bg-slate-50 border rounded-lg" />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">備註說明</label>
+                    <textarea rows="2" placeholder="宣傳重點..." value={formData.notes} onChange={(e) => setFormData({ ...formData, notes: e.target.value })} className="w-full text-sm p-2.5 bg-slate-50 border rounded-lg"></textarea>
+                  </div>
+
+                  <div className="space-y-3 pt-2 border-t">
+                    <div className="flex justify-between items-center">
+                      <label className="text-sm font-bold text-slate-800">欲投放媒體與走期規劃</label>
+                      <span className="text-xs text-slate-400">共 {formData.mediaItems.length} 家媒體</span>
+                    </div>
+                    <div className="space-y-3">
+                      {formData.mediaItems.map((item, idx) => (
+                        <div key={item.id} className="p-3 bg-slate-50 rounded-xl border space-y-2">
+                          <div className="flex justify-between items-center text-xs text-slate-500">
+                            <span>媒體項目 #{idx + 1}</span>
+                            {formData.mediaItems.length > 1 && <button type="button" onClick={() => handleRemoveMediaRow(item.id)} className="text-rose-600 font-semibold">✕ 移除</button>}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                            <div>
+                              <label className="block text-[11px] text-slate-500 mb-0.5">媒體名稱</label>
+                              <input type="text" list="media-presets" placeholder="選擇媒體" value={item.name} onChange={(e) => handleMediaChange(item.id, 'name', e.target.value)} className="w-full text-xs p-2 bg-white border rounded" />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-500 mb-0.5">原預算</label>
+                              <input type="number" placeholder="0" value={item.exBudget} onChange={(e) => handleMediaChange(item.id, 'exBudget', e.target.value)} className="w-full text-xs p-2 bg-white border rounded" />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-500 mb-0.5">公關建議金額</label>
+                              <input type="number" placeholder="0" value={item.prBudget} onChange={(e) => handleMediaChange(item.id, 'prBudget', e.target.value)} className="w-full text-xs p-2 bg-white border rounded text-blue-600 font-semibold" />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-500 mb-0.5">走期</label>
+                              <div className="flex items-center space-x-1">
+                                <input type="date" value={item.startDate} onChange={(e) => handleMediaChange(item.id, 'startDate', e.target.value)} className="w-1/2 text-[10px] p-1.5 bg-white border rounded" />
+                                <span className="text-slate-400">~</span>
+                                <input type="date" value={item.endDate} onChange={(e) => handleMediaChange(item.id, 'endDate', e.target.value)} className="w-1/2 text-[10px] p-1.5 bg-white border rounded" />
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* 左下角：新增媒體按鈕 */}
+                    <div className="pt-1 flex justify-start">
+                      <button
+                        type="button"
+                        onClick={handleAddMediaRow}
+                        className="text-xs bg-blue-50 hover:bg-blue-100 text-blue-600 border border-blue-200 px-3 py-1.5 rounded-lg font-semibold shadow-sm transition-all flex items-center"
+                      >
+                        <span className="mr-1 font-bold">+</span> 新增媒體
+                      </button>
+                    </div>
+                  </div>
+
+                  <datalist id="exhibition-name-presets">
+                    {dynamicExhibitionNames.map(name => (<option key={name} value={name} />))}
+                  </datalist>
+
+                  <datalist id="department-presets">
+                    {dynamicDepartments.map(dept => (<option key={dept} value={dept} />))}
+                  </datalist>
+
+                  <datalist id="media-presets">
+                    {dynamicMediaList.map(m => (<option key={m} value={m} />))}
+                  </datalist>
+
+                  <datalist id="year-presets">
+                    {Array.from(new Set([...PRESET_YEARS, ...availableYears])).sort().map(y => (
+                      <option key={y} value={y} />
+                    ))}
+                  </datalist>
+
+                  <div className="pt-4 border-t flex justify-end space-x-3">
+                    <button type="button" onClick={() => setIsModalOpen(false)} className="px-4 py-2 text-sm text-slate-600 rounded-lg">取消</button>
+                    <button type="submit" className="px-5 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white font-medium rounded-lg shadow">儲存並同步至雲端</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          <footer className="bg-slate-900 text-slate-400 py-4 border-t text-center text-xs">
+            外貿協會公關組 媒體預算整合管理系統 &copy; {new Date().getFullYear()} Taiwan External Trade Development Council
+          </footer>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
